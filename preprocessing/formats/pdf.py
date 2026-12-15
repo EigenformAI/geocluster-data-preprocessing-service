@@ -19,7 +19,7 @@ from .common import (
     write_json,
     write_text,
 )
-from .pdf_common import bounds, raise_if_fatal
+from .pdf_common import bounds, has_content, raise_if_fatal
 from .pdf_recovery import PDFRecovery
 from .transcription import envelope
 
@@ -34,12 +34,13 @@ class FigureDetector(Protocol):
 
 
 class NativeFigureDetector:
-    version = "native-images-caption-page-2"
+    version = "native-images-caption-page-3"
     limitations = ("Embedded image rectangles and pages with Figure/Fig. captions only; "
                    "uncaptioned vector figures may be missed, images can include logos or scanned pages, "
                    "and caption-page bounds are whole-page evidence, not precise figure segmentation. "
                    "Overlapping images are grouped before a configurable minimum displayed dimension filter; "
-                   "small standalone images may contain meaningful content. Every image disposition is recorded.")
+                    "small standalone images may contain meaningful content. Pure white crops at display resolution "
+                    "are excluded. Every image disposition is recorded.")
 
     def __init__(self, *, min_dimension_points: float = 16, group_overlaps: bool = True, caption_page: bool = True):
         if isinstance(min_dimension_points, bool) or not isinstance(min_dimension_points, (int, float)) or not math.isfinite(min_dimension_points) or min_dimension_points < 0:
@@ -110,9 +111,15 @@ class NativeFigureDetector:
 class Renderer:
     def __init__(self, source, pixel_limit):
         self.source, self.pixel_limit, self.document = source, pixel_limit, None
+        self.cached = None
 
-    def render(self, page_index: int, target: Path, bbox=None, media_box=None):
+    def _page_image(self, page_index, media_box):
         import pypdfium2
+        if self.cached is not None:
+            if self.cached[0] == page_index:
+                return self.cached[1:]
+            self.cached[1].close()
+            self.cached = None
         if self.document is None:
             self.document = pypdfium2.PdfDocument(self.source)
         page = self.document[page_index]
@@ -128,27 +135,56 @@ class Renderer:
                 scale *= 0.95
             bitmap = page.render(scale=scale)
             try:
-                image = bitmap.to_pil()
-                try:
-                    if bbox is not None:
-                        rectangle = (max(0, math.floor(bbox[0] * scale)), max(0, math.floor(bbox[1] * scale)),
-                                     min(image.width, math.ceil(bbox[2] * scale)), min(image.height, math.ceil(bbox[3] * scale)))
-                        if rectangle[0] >= rectangle[2] or rectangle[1] >= rectangle[3]:
-                            raise ServiceError("INVALID_INPUT", "Figure bounds do not intersect the rendered page.")
-                        cropped = image.crop(rectangle)
-                        image.close()
-                        image = cropped
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    image.save(target, "PNG")
-                    return {"width": image.width, "height": image.height, "pixelsPerPoint": scale}
-                finally:
-                    image.close()
+                # Own the pixels independently of PDFium's bitmap lifetime.
+                with bitmap.to_pil() as image:
+                    self.cached = (page_index, image.convert("RGB"), scale)
+                    return self.cached[1:]
             finally:
                 bitmap.close()
         finally:
             page.close()
 
+    def render(self, page_index: int, target: Path, bbox=None, media_box=None):
+        image, scale = self._page_image(page_index, media_box)
+        if bbox is not None:
+            rectangle = (max(0, math.floor(bbox[0] * scale)), max(0, math.floor(bbox[1] * scale)),
+                         min(image.width, math.ceil(bbox[2] * scale)), min(image.height, math.ceil(bbox[3] * scale)))
+            if rectangle[0] >= rectangle[2] or rectangle[1] >= rectangle[3]:
+                raise ServiceError("INVALID_INPUT", "Figure bounds do not intersect the rendered page.")
+            image = image.crop(rectangle)
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            image.save(target, "PNG", compress_level=1)
+            return {"width": image.width, "height": image.height, "pixelsPerPoint": scale}
+        finally:
+            if bbox is not None:
+                image.close()
+
+    def white_images(self, page_index, page):
+        """Exclude only wholly white, fully sampled embedded images. Fail open."""
+        for index, item in enumerate(page.images, 1):
+            box = bounds(page, [item["x0"], item["top"], item["x1"], item["bottom"]])["bbox"]
+            if min(box[2] - box[0], box[3] - box[1]) < 1:
+                continue
+            image, scale = self._page_image(page_index, page.page_obj.mediabox)
+            x, y, right, bottom = (value * scale for value in box)
+            if (x < 0 or y < 0 or right > image.width or bottom > image.height
+                    or max(item["srcsize"]) > max(right - x, bottom - y)
+                    or min(item["srcsize"]) > min(right - x, bottom - y)):
+                continue
+            if self.white_crop(page_index, page, box):
+                yield index
+
+    def white_crop(self, page_index, page, box):
+        image, scale = self._page_image(page_index, page.page_obj.mediabox)
+        x, y, right, bottom = (value * scale for value in box)
+        with image.crop((math.floor(x), math.floor(y), math.ceil(right), math.ceil(bottom))) as crop:
+            return all(low == 255 for low, _ in crop.getextrema())
+
     def close(self):
+        if self.cached is not None:
+            self.cached[1].close()
+            self.cached = None
         if self.document is not None:
             self.document.close()
             self.document = None
@@ -202,7 +238,7 @@ class Renderer:
                                      "imageToPage": base_inverse, "bbox": actual_box, "requestedBBox": list(bbox)}
                     if orientation:
                         original = target.with_name(target.stem + ".source.png")
-                        image.save(original, "PNG")
+                        image.save(original, "PNG", compress_level=1)
                         rotated = image.transpose({90: Image.Transpose.ROTATE_270,
                                                    180: Image.Transpose.ROTATE_180,
                                                    270: Image.Transpose.ROTATE_90}[orientation])
@@ -213,7 +249,7 @@ class Renderer:
                                    180: [-a, -b, -c, -d, w - e, h - f],
                                    270: [b, -a, d, -c, f, w - e]}[orientation]
                     inverse = invert(forward)
-                    image.save(target, "PNG")
+                    image.save(target, "PNG", compress_level=1)
                     return {"width": image.width, "height": image.height, "pixelsPerPoint": scale,
                             "dpi": dpi, "orientation": orientation, "cropMargin": 0,
                             "pageToImage": forward, "imageToPage": inverse,
@@ -230,7 +266,7 @@ class Renderer:
 
 class PDFAdapter:
     extensions = (".pdf",)
-    version = "5"
+    version = "6"
 
     def __init__(self, figure_detector: FigureDetector | None = None):
         self.figure_detector = figure_detector
@@ -334,16 +370,18 @@ class PDFAdapter:
                     try:
                         text_path = f"text/page_{page_number:04d}.native.txt"
                         if recovery.reused_native():
-                            text = (output_dir / text_path).read_text(encoding="utf-8")
+                            if (output_dir / text_path).is_file():
+                                text = (output_dir / text_path).read_text(encoding="utf-8")
                         else:
                             text = page.extract_text() or ""
                             recovery.replace_product(text_path)
-                            write_text(result, output_dir, text_path, text, "page-text", source=source, method="native")
+                            if has_content(text):
+                                write_text(result, output_dir, text_path, text, "page-text", source=source, method="native")
                         words = recovery.words(page, page_number)
                         if not recovery.reused_native():
                             recovery.replace_product(f"text/page_{page_number:04d}.json")
                             write_json(result, output_dir, f"text/page_{page_number:04d}.json", {"source": source, "words": words}, "page-evidence", source=source)
-                        page_record["nativeTextPath"] = text_path
+                        page_record["nativeTextPath"] = text_path if has_content(text) else None
                         recovery.native(page, words)
                         recovery.complete_native()
                         page_record["nativeStatus"] = "succeeded"
@@ -354,9 +392,19 @@ class PDFAdapter:
 
                     # An image-heavy page can contain only a native footer/caption;
                     # text presence alone is insufficient evidence of complete text.
+                    if type(detector) is NativeFigureDetector and recovery.available() and page.images:
+                        try:
+                            recovery.blank_images = set(renderer.white_images(page_number - 1, page))
+                        except Exception as exc:  # noqa: BLE001 — fall back to regular per-stage rendering
+                            raise_if_fatal(exc)
                     try:
-                        image_area = sum(max(0, i["x1"] - i["x0"]) * max(0, i["bottom"] - i["top"]) for i in page.images)
-                        needs_ocr = not text.strip() or image_area >= page.width * page.height * 0.5
+                        image_area = sum(max(0, i["x1"] - i["x0"]) * max(0, i["bottom"] - i["top"])
+                                         for n, i in enumerate(page.images, 1) if n not in recovery.blank_images)
+                        needs_ocr = not has_content(text) or image_area >= page.width * page.height * 0.5
+                        if (recovery.blank_images and len(recovery.blank_images) == len(page.images)
+                                and not page.chars and not page.edges
+                                and renderer.white_crop(page_number - 1, page, source["bounds"]["bbox"])):
+                            needs_ocr = False
                     except Exception as exc:  # noqa: BLE001 — unknown image coverage requires OCR
                         raise_if_fatal(exc)
                         needs_ocr = True
@@ -389,7 +437,8 @@ class PDFAdapter:
                             text_ocr = structured["text"]
                             page_record["ocrStatus"] = "succeeded"
                             recovery.replace_product(ocr_path)
-                            write_text(result, output_dir, ocr_path, text_ocr, "page-ocr", source=source, method="model-transcription", model=model)
+                            if has_content(text_ocr):
+                                write_text(result, output_dir, ocr_path, text_ocr, "page-ocr", source=source, method="model-transcription", model=model)
                         except Exception as exc:  # noqa: BLE001 — model/render failure is a per-page outcome
                             page_ok = False
                             page_record["ocrStatus"] = interrupted(exc, page_number, "PAGE_OCR_FAILED", f"OCR on page {page_number} failed; native evidence is retained.")
@@ -403,6 +452,15 @@ class PDFAdapter:
                         if type(detector) is NativeFigureDetector:
                             audit = detector.inspect(page, text)
                             detected = audit["candidates"]
+                            for candidate in detected:
+                                indices = candidate["imageIndices"]
+                                if (candidate["method"] != "caption-page" and set(indices) <= recovery.blank_images
+                                        and (len(indices) == 1 or renderer.white_crop(
+                                            page_number - 1, page, bounds(page, candidate["bbox"])["bbox"]))):
+                                    for index in indices:
+                                        audit["images"][index - 1]["disposition"] = "excluded-white"
+                                    candidate["excluded"] = True
+                                    audit["excludedCount"] += len(indices)
                             audit_path = f"text/page_{page_number:04d}.figure-detection.json"
                             recovery.replace_product(audit_path)
                             write_json(result, output_dir, audit_path, {"source": source, **audit}, "figure-detection", source=source)
@@ -410,7 +468,7 @@ class PDFAdapter:
                             excluded = audit["excludedCount"]
                             if audit["excludedCount"]:
                                 finding(result, "FIGURE_DETECTOR_EXCLUSIONS",
-                                        f"Page {page_number}: {audit['excludedCount']} embedded images excluded by detector geometry rules; inspect the detector evidence and override options if needed.",
+                                        f"Page {page_number}: {audit['excludedCount']} embedded images excluded by geometry or white-crop checks; inspect the detector evidence for details.",
                                         sourcePages=[page_number], evidencePath=audit_path)
                         else:
                             detected = detector.detect(page, text)
@@ -421,6 +479,8 @@ class PDFAdapter:
                         page_ok = False
                         page_record["figureDetectionStatus"] = interrupted(exc, page_number, "FIGURE_DETECTION_FAILED", f"Figure discovery on page {page_number} failed.")
                     for figure_index, candidate in enumerate(detected, 1):
+                        if candidate.get("excluded"):
+                            continue
                         figure_id = f"figure_p{page_number:04d}_{figure_index:04d}"
                         previous_figure, figure_complete = recovery.reuse_figure(figure_id)
                         if figure_complete:
@@ -458,9 +518,11 @@ class PDFAdapter:
                                 transcription = envelope(ocr)['text']
                                 ocr_path = f"figures/{figure_id}.ocr.txt"
                                 recovery.replace_product(ocr_path)
-                                write_text(result, output_dir, ocr_path, transcription, "figure-ocr", source=figure_source,
-                                           figureId=figure_id, status='succeeded', method='model-transcription', model=model)
-                                figure.update({"ocrPath": ocr_path, "ocrStatus": "succeeded", "ocrModel": model})
+                                if has_content(transcription):
+                                    write_text(result, output_dir, ocr_path, transcription, "figure-ocr", source=figure_source,
+                                               figureId=figure_id, status='succeeded', method='model-transcription', model=model)
+                                    figure["ocrPath"] = ocr_path
+                                figure.update({"ocrStatus": "succeeded", "ocrModel": model})
                         except Exception as exc:  # noqa: BLE001 — retain figure identity even if rendering/OCR fails
                             figure["outcome"] = "partial"
                             page_ok = False

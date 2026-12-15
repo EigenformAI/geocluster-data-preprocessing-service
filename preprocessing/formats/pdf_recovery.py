@@ -2,7 +2,7 @@ import copy
 import hashlib
 import json
 import math
-from itertools import pairwise
+from itertools import chain, pairwise
 from pathlib import Path
 from statistics import median
 
@@ -15,7 +15,7 @@ from preprocessing.table_recovery import (
 )
 
 from .common import coverage, finding, product, stage_outcome, write_json, write_text
-from .pdf_common import bounds, raise_if_fatal
+from .pdf_common import bounds, has_content, raise_if_fatal
 from .pdf_tables import (
     aggregate_reads,
     assess_geometry,
@@ -95,6 +95,34 @@ def _upright_transforms(size, orientation):
 def _whole_read(candidate):
     scope = candidate.get("transcriptScope", {})
     return scope.get("complete", True) and scope.get("kind") != "tile" and not candidate.get("aggregationIssues")
+
+
+def _export_rows(candidate):
+    if candidate["method"] == "native-text-layer" and not any(
+            c["rowSpan"] > 1 or c["columnSpan"] > 1 for c in candidate["cells"]):
+        return candidate["rows"]
+    return candidate["logicalRows"]
+
+
+def _has_values(rows):
+    return any(has_content(value) for row in rows for value in row)
+
+
+def _blank_grid(page, table, rows):
+    """Only discard empty ruling geometry. Images and outlined glyphs need vision."""
+    if _has_values(rows):
+        return False
+    # An interior stroke can be a tally, a minus sign or part of an outlined
+    # glyph. Unlike area intersection, strict overlap also finds zero-width ink.
+    x0, y0, x1, y1 = table.bbox
+    for obj in chain(page.chars, page.images, page.edges):
+        if obj["x0"] >= x1 or obj["x1"] <= x0 or obj["top"] >= y1 or obj["bottom"] <= y0:
+            continue
+        if any(obj["x0"] < right and left < obj["x1"] and obj["top"] < bottom and top < obj["bottom"]
+               for left, top, right, bottom in table.cells):
+            return False
+    return not any(rect.get("fill") and _intersection(table.bbox, (rect["x0"], rect["top"], rect["x1"], rect["bottom"]))
+                   for rect in page.rects)
 
 
 def _same_occurrence(a, b):
@@ -245,6 +273,8 @@ class PDFRecovery:
         self.candidates = []
         self.base_words = []
         self.images = []
+        self.blank_images = set()
+        self.exclusions = []
         self.page_tables = []
         self.candidate_path = f"tables/evidence/page_{page:04d}.candidates.jsonl"
         self.serial = 0
@@ -295,15 +325,17 @@ class PDFRecovery:
         unit = self.units[f"p{self.page:04d}:page-ocr"]
         if unit["state"] != "completed":
             return False
-        record.update(ocrStatus="succeeded", ocrPath=f"text/page_{self.page:04d}.ocr.txt")
+        path = f"text/page_{self.page:04d}.ocr.txt"
+        record.update(ocrStatus="succeeded", ocrPath=path if path in unit["evidencePaths"] else None)
         return True
 
     def add(self, candidate):
         self.candidates.append(candidate)
-        self.persist_candidates()
         return candidate
 
     def persist_candidates(self):
+        if not self.candidates:
+            return
         target = self.output / self.candidate_path
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text("".join(json.dumps(c, ensure_ascii=False) + "\n" for c in self.candidates), encoding="utf-8")
@@ -322,12 +354,20 @@ class PDFRecovery:
 
     def native(self, page, words):
         self.media_box = list(page.page_obj.mediabox)
+        if self.reused_native():
+            self.exclusions = list(self.units[f"p{self.page:04d}:native"].get("exclusions", []))
+            return
         if any(c["method"] == "native-text-layer" for c in self.candidates):
             return
         self.check_work()
+        forced = self.policy["geometry"] == "force" or self.page in self.policy["forcePages"]
         for table in page.find_tables():
             rows = table.extract() or []
             if rows:
+                if not forced and _blank_grid(page, table, rows):
+                    self.exclusions.append({"reason": "empty-rulings", "bounds": bounds(page, table.bbox),
+                                            "rows": len(rows), "columns": max(map(len, rows))})
+                    continue
                 cells = [[None if cell is None else bounds(page, cell)["bbox"] for cell in row.cells] for row in table.rows]
                 self.add(candidate_from_rows(self.next_id(), self.page, bounds(page, table.bbox), rows,
                                              "native-text-layer", cell_bounds=cells, words=words))
@@ -338,7 +378,8 @@ class PDFRecovery:
             for parent in initial:
                 if parent["method"] != "native-text-layer" or not parent["columnIntervals"]:
                     continue
-                forced = self.policy["geometry"] == "force" or self.page in self.policy["forcePages"]
+                if not forced and not _has_values(parent["rows"]):
+                    continue
                 if not forced and not assess_geometry(parent, words)["suspect"]:
                     continue
                 self.check_work()
@@ -346,8 +387,16 @@ class PDFRecovery:
                 absolute = [rectangle[0] + page.bbox[0], rectangle[1] + page.bbox[1],
                             rectangle[2] + page.bbox[0], rectangle[3] + page.bbox[1]]
                 try:
-                    crop = page.crop(absolute)
-                    edges = sorted({v + page.bbox[0] for interval in parent["columnIntervals"] for v in interval})
+                    # Printing bleed may put a rule just outside the MediaBox.
+                    # Clamp both the crop and explicit lines, not source evidence.
+                    left, top, right, bottom = page.bbox
+                    crop = page.crop((max(left, absolute[0]), max(top, absolute[1]),
+                                      min(right, absolute[2]), min(bottom, absolute[3])))
+                    edges = sorted({max(crop.bbox[0], min(crop.bbox[2], v + left))
+                                    for interval in parent["columnIntervals"] for v in interval})
+                    if len(edges) < 2:
+                        parent["issues"].append({"kind": "no-visible-column-interval"})
+                        continue
                     for table in crop.find_tables({"vertical_strategy": "explicit", "explicit_vertical_lines": edges,
                                                   "horizontal_strategy": "text"}):
                         rows = table.extract() or []
@@ -484,10 +533,15 @@ class PDFRecovery:
         return candidate
 
     def complete_native(self):
-        paths = [f"text/page_{self.page:04d}.native.txt", f"text/page_{self.page:04d}.json"]
+        paths = [f"text/page_{self.page:04d}.json"]
+        native_text = f"text/page_{self.page:04d}.native.txt"
+        if (self.output / native_text).is_file():
+            paths.append(native_text)
         if self.candidates:
+            self.persist_candidates()
             paths.append(self.candidate_path)
-        self.units[f"p{self.page:04d}:native"].update(state="completed", evidencePaths=paths)
+        self.units[f"p{self.page:04d}:native"].update(state="completed", evidencePaths=paths,
+                                                      exclusions=list(self.exclusions))
 
     def ocr_candidate(self, page, table, model):
         box = _normalized_box(table.get("bounds", table.get("bbox")), page)
@@ -621,7 +675,6 @@ class PDFRecovery:
             if parent["id"] in replacements:
                 parent.update(superseded=True, refinedCandidateIds=replacements[parent["id"]],
                               refinementReason="scout-physical-occurrences")
-        self.persist_candidates()
 
     def groups(self):
         active = [c for c in self.candidates if not c.get("superseded") and c["method"] not in {"visual", "tile-aggregation", "geometry"}]
@@ -657,16 +710,18 @@ class PDFRecovery:
         """Resume identity follows physical bounds, never a new proposal's list index."""
         matches = []
         current = _box(group["bounds"])
-        if self.page not in self.invalidated_pages and current:
-            for table in self.previous.get("tables", []):
-                prior = _box(table.get("source", {}).get("bounds"))
-                if table.get("source", {}).get("page") != self.page or table["id"] in self.claimed_table_ids or not prior:
+        if self.page not in self.invalidated_pages:
+            # Pending or unreadable grids have no export. Their completed tile
+            # reads and cumulative pass allowances still belong to this region.
+            for unit in self.old_units.values():
+                if unit["kind"] != "table-confirmation" or unit["source"]["page"] != self.page:
                     continue
-                intersection = _intersection(current, prior)
-                union = ((current[2] - current[0]) * (current[3] - current[1]) +
-                         (prior[2] - prior[0]) * (prior[3] - prior[1]) - intersection)
-                if all(abs(a - b) <= 2 for a, b in zip(current, prior)) or intersection / union >= .8:
-                    matches.append(table["id"])
+                if unit["regionId"] in self.claimed_table_ids:
+                    continue
+                prior = _box(unit.get("occurrenceBounds"))
+                if _same_occurrence(current, prior) or (
+                        current is prior is None and group["candidateIds"] == unit.get("proposalIds")):
+                    matches.append(unit["regionId"])
         if len(matches) == 1:
             identity = matches[0]
         else:
@@ -703,15 +758,31 @@ class PDFRecovery:
                                  (assess_geometry(c)["suspect"] or any(i["kind"] == "alternate-extraction-failed" for i in c["issues"]))
                                  for c in self.candidates if not c.get("superseded")):
             reasons.append("suspect-native-geometry")
-        for image in page.images:
+        for index, image in enumerate(page.images, 1):
             box = bounds(page, [image["x0"], image["top"], image["x1"], image["bottom"]])["bbox"]
+            if index in self.blank_images and not force:
+                self.exclusions.append({"reason": "white-image", "bounds": box, "index": index})
+                continue
             inspected = ocr_inspected and not any(c["bounds"] is None and not c.get("superseded") for c in self.candidates)
             planned_read = self.policy["vision"] == "confirm-all" and any(c["bounds"] and _contains(_box(c["bounds"]), box) for c in self.candidates if not c.get("superseded"))
             self.images.append({"bounds": box, "disposition": "inspected" if inspected else "pending", "plannedTableRead": planned_read})
         if any(i["disposition"] == "pending" and not i["plannedTableRead"] for i in self.images):
             reasons.append("unclaimed-images")
         if not self.candidates and getattr(page, "edges", []):
-            reasons.append("ruling-without-region")
+            grids = [e["bounds"]["bbox"] for e in self.exclusions if e["reason"] == "empty-rulings"]
+            remaining = [edge for edge in page.edges if not any(_contains(grid, bounds(page, (
+                edge["x0"], edge["top"], edge["x1"], edge["bottom"]))["bbox"]) for grid in grids)]
+            aligned = False
+            if len(remaining) == 1:
+                # One header rule can be the only ruling in a short table.
+                edge_y = remaining[0]["top"] - page.bbox[1]
+                nearby = [w for w in self.base_words
+                          if abs(w["bbox"][1] - edge_y) <= 4 * (w["bbox"][3] - w["bbox"][1])]
+                aligned = bool(propose_regions(nearby, self.page, min_rows=2))
+            if len(remaining) >= 2 or page.curves or aligned:
+                reasons.append("ruling-without-region")
+            else:
+                self.exclusions.append({"reason": "isolated-or-empty-rulings", "edgeCount": len(page.edges)})
         if reasons and self.policy["vision"] != "off":
             self.scout(page, reasons)
             scout = self.units[f"p{self.page:04d}:scout"]
@@ -728,13 +799,17 @@ class PDFRecovery:
         by_id = {c["id"]: c for c in self.candidates}
         for group in groups:
             identity = self.occurrence_identity(group)
+            if self.units.get(identity + ":confirmation", {}).get("reason") in {"explicit-empty-grid", "explicit-non-table"}:
+                self.discovery["rejectedProposals"] += 1
+                continue
             reused = next((t for t in self.previous.get("tables", []) if t["id"] == identity and
                            self.units.get(identity + ":confirmation", {}).get("state") == "completed"), None)
             if reused:
                 self.result["tables"].append(copy.deepcopy(reused))
                 continue
             candidates = [by_id[c] for c in group["candidateIds"]]
-            baseline = next((c for c in candidates if c["method"] == "native-text-layer"), candidates[0])
+            populated = [c for c in candidates if _has_values(_export_rows(c))]
+            baseline = next((c for c in populated if c["method"] == "native-text-layer"), (populated or candidates)[0])
             geometry_frame = {"pageSize": [page.width, page.height], "orientation": baseline.get("orientation", 0)}
             baseline_view = self.comparison_view(baseline, geometry_frame)
             assessment = assess_geometry(baseline_view) if work_available else {"suspect": True, "triggers": ["work-budget-exhausted"], "baselineBands": []}
@@ -760,16 +835,17 @@ class PDFRecovery:
             if recovered["candidate"]["id"] != baseline["id"]:
                 self.add(recovered["candidate"])
                 candidates.append(recovered["candidate"])
-            selected = recovered["candidate"]
-            required = self.policy["vision"] == "confirm-all" or (self.policy["vision"] == "on-demand" and (assessment["suspect"] or force or baseline["method"] == "scout" or baseline.get("weakProposal")))
+            selected = recovered["candidate"] if _has_values(_export_rows(recovered["candidate"])) else baseline
+            required = self.policy["vision"] == "confirm-all" or (self.policy["vision"] == "on-demand" and (assessment["suspect"] or force or not populated or baseline.get("weakProposal")))
             old = self.old_units.get(identity + ":confirmation", {})
             dependencies = [f"p{self.page:04d}:native"]
             if baseline.get("physicalRegionId"):
                 dependencies.append(f"p{self.page:04d}:scout")
             unit = self.unit(identity + ":confirmation", "table-confirmation", self.page,
-                             dependencies=dependencies, passesSpent=old.get("passesSpent", 0),
-                             activePass=old.get("activePass"), regionId=identity,
-                             readPasses=copy.deepcopy(old.get("readPasses", {})))
+                              dependencies=dependencies, passesSpent=old.get("passesSpent", 0),
+                              activePass=old.get("activePass"), regionId=identity,
+                              occurrenceBounds=group["bounds"], proposalIds=group["candidateIds"],
+                              readPasses=copy.deepcopy(old.get("readPasses", {})))
             unit["evidencePaths"] = [self.candidate_path]
             item = {"id": identity, "page": self.page, "bounds": group["bounds"], "mediaBox": self.media_box,
                     "baselineCheck": assessment.get('baselineCheck', {'state': 'not-checked', 'reason': 'work-budget-exhausted'}),
@@ -822,7 +898,8 @@ class PDFRecovery:
                           any(g["ambiguousWith"] for g in groups) or scout_unit and scout_unit["state"] != "completed")
         self.replace_product(audit_path)
         write_json(self.result, self.output, audit_path, {"source": {"page": self.page}, "groups": groups,
-                   "images": self.images, "triggers": reasons}, "table-discovery", source={"page": self.page})
+                   "images": self.images, "triggers": reasons, "exclusions": self.exclusions},
+                   "table-discovery", source={"page": self.page})
         discovery_unit = self.units[f"p{self.page:04d}:discovery"]
         discovery_unit.update(state="unresolved" if unresolved else "completed", evidencePaths=[audit_path] + ([self.candidate_path] if self.candidates else []))
         if not work_available:
@@ -1139,12 +1216,17 @@ class PDFRecovery:
 
     def reject_non_table(self, item, visual):
         aggregation = self.units.get(visual.get("readAggregationId"), {})
-        if (visual["tablePresent"] or not item["weakProposal"] or not _whole_read(visual)
-                or aggregation.get("state") != "completed"):
+        if not _whole_read(visual) or aggregation.get("state") != "completed":
+            return False
+        # Unreadable or omitted positions are not affirmative evidence of blanks.
+        empty = not any(_has_values(_export_rows(c)) for c in item["candidates"])
+        complete_blank = not any(pos["state"] in {"unreadable", "omitted"}
+                                 for row in visual["grid"] for pos in row)
+        if not ((not visual["tablePresent"] and item["weakProposal"]) or (empty and complete_blank)):
             return False
         item["rejected"] = True
         self.complete_confirmation(item, [visual])
-        item["unit"]["reason"] = "explicit-non-table"
+        item["unit"]["reason"] = "explicit-empty-grid" if visual["tablePresent"] else "explicit-non-table"
         self.discovery["rejectedProposals"] += 1
         return True
 
@@ -1165,7 +1247,8 @@ class PDFRecovery:
             fresh_pair = visual_pair and (not prior_pass or not current_pass or prior_pass != current_pass)
             weak_only = native and item.get("weakProposal") and item["recovery"]["triggers"] == ["low-evidence-alignment-proposal"]
             resolvable = item["recovery"]["state"] != "unresolved" or fresh_pair or weak_only
-            if comparison["agreed"] and not stale_native and resolvable and not item["ambiguity"] and not item["unit"].get("seamIssues"):
+            if (comparison["agreed"] and _has_values(_export_rows(baseline)) and not stale_native
+                    and resolvable and not item["ambiguity"] and not item["unit"].get("seamIssues")):
                 basis = "native-vision" if native else "ocr-vision" if baseline["method"] == "model-transcription" else "repeat-vision"
                 if fresh_pair:
                     item.setdefault("recoveryHistory", copy.deepcopy(item["recovery"]))
@@ -1182,7 +1265,7 @@ class PDFRecovery:
                 return
         item["confirmation"] = {"state": "unresolved", "basis": None}
         item["unit"]["state"] = "unresolved"
-        if visual["rowCount"] and (not item["selected"]["rowCount"] or
+        if _has_values(_export_rows(visual)) and (not _has_values(_export_rows(item["selected"])) or
                                    not _whole_read(item["selected"]) and _whole_read(visual)):
             item["selected"] = visual
         self.emit("disagreement", page=item["page"], candidateId=visual["id"])
@@ -1220,13 +1303,16 @@ class PDFRecovery:
 
     def finish(self, write_table):
         # First reads for all pages have already run. Only now spend optional allowances.
+        loaded_page = None
         for deferred in self.pending:
             item = json.loads((self.output / deferred["workPath"]).read_text())
             item["unit"] = self.units[item["unit"]["id"]]
             self.page = item["page"]
             self.candidate_path = f"tables/evidence/page_{self.page:04d}.candidates.jsonl"
-            self.candidates = [json.loads(line) for line in (self.output / self.candidate_path).read_text().splitlines()] if (self.output / self.candidate_path).is_file() else []
-            self.serial = max((int(c["id"].rsplit("_", 1)[-1]) for c in self.candidates), default=0)
+            if self.page != loaded_page:
+                self.candidates = [json.loads(line) for line in (self.output / self.candidate_path).read_text().splitlines()]
+                self.serial = max((int(c["id"].rsplit("_", 1)[-1]) for c in self.candidates), default=0)
+                loaded_page = self.page
             unit = item["unit"]
             if item["confirmation"]["state"] == "unresolved" and not item.get("rejected"):
                 while unit.get("activePass") or unit.get("passesSpent", 0) < self.policy["maxAdditionalPasses"]:
@@ -1237,6 +1323,7 @@ class PDFRecovery:
                         unit["activePass"] = "dispute_" + str(unit["passesSpent"])
                         self.passes += 1
                     visual = self.read(item, unit["activePass"], "table-reread")
+                    self.persist_candidates()
                     if visual:
                         unit["activePass"] = None
                         self.compare(item, visual)
@@ -1245,21 +1332,20 @@ class PDFRecovery:
                             unit["activePass"] = None
                             continue
                         break
-                    if item["confirmation"]["state"] == "agreed":
+                    if item.get("rejected") or item["confirmation"]["state"] == "agreed":
                         break
             if item.get("rejected"):
                 continue
             selected = item["selected"]
-            if not selected["rowCount"]:
+            rows = _export_rows(selected)
+            if not _has_values(rows):
                 unit["state"] = "unresolved" if unit["state"] == "completed" else unit["state"]
+                unit.setdefault("reason", "no-readable-table-values")
                 self.discovery["unresolvedRegions"] += 1
                 continue
             # Candidate validation precedes any canonical writer; rows are never counted for alternatives.
-            rows = selected["logicalRows"] if selected["method"] != "native-text-layer" or any(
-                c["rowSpan"] > 1 or c["columnSpan"] > 1 for c in selected["cells"]) else selected["rows"]
             if any(not isinstance(row, list) or any(v is not None and not isinstance(v, str) for v in row) for row in rows):
                 raise ServiceError("MODEL_OUTPUT_INVALID", "Selected table rows are invalid.")
-            self.persist_candidates()
             for path in (f"tables/{item['id']}.jsonl", f"tables/{item['id']}.csv"):
                 self.replace_product(path)
             source_bounds = copy.deepcopy(item["bounds"])
@@ -1323,7 +1409,7 @@ class PDFRecovery:
         summary.update(discoveredTables=len(states), modelCalls=self.calls, additionalPasses=self.passes,
                        callBudgetExhausted=self.policy["maxModelCalls"] is not None and self.calls >= self.policy["maxModelCalls"])
         required_units = [u for u in self.units.values() if u["kind"] == "table-confirmation" and
-                          u["state"] != "not_applicable" and u.get("reason") != "explicit-non-table"]
+                          u["state"] != "not_applicable" and u.get("reason") not in {"explicit-non-table", "explicit-empty-grid"}]
         summary["requiredOccurrences"] = len(required_units)
         self.discovery["acceptedOccurrences"] = len(states)
         self.result["coverage"].update(tableDiscovery=self.discovery, tableConfirmation=summary)

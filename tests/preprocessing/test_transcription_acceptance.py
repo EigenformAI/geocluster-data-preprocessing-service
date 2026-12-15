@@ -55,10 +55,16 @@ def test_valid_page_and_figure_envelopes_accept_empty_or_literal_source_text(tmp
     result, output = extract(source, tmp_path, Response())
     assert result['coverage']['completed'] == 1
     for kind in ('page-ocr', 'figure-ocr'):
-        accepted = next(p for p in result['products'] if p['kind'] == kind)
-        assert (output / accepted['path']).read_text() == text
+        accepted = [p for p in result['products'] if p['kind'] == kind]
+        record = json.loads((output / 'text/pages.jsonl').read_text()) if kind == 'page-ocr' else result['figures'][0]
+        assert record['ocrStatus'] == 'succeeded'
+        if text:
+            assert (output / accepted[0]['path']).read_text() == text
+        else:
+            assert not accepted and record['ocrPath'] is None
         raw = next(p for p in result['products'] if p['kind'] == kind + '-response')
         assert json.loads((output / raw['path']).read_text())['text'] == text
+    assert not any(p['kind'] == 'page-text' for p in result['products'])
 
 
 @pytest.mark.parametrize('raw', ['operational commentary', '{"text":42}', '{"text":"a","extra":true}'])
