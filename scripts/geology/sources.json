@@ -1,0 +1,27 @@
+{
+  "riverton.pdf": {
+    "title": "US Geological Survey Open-File Report 2012–1257: Reconnaissance Soil Geochemistry at the Riverton Uranium Mill Tailings Remedial Action Site, Fremont County, Wyoming",
+    "url": "https://pubs.usgs.gov/of/2012/1257/OF12-1257.pdf",
+    "sha256": "548cce4d76d76d7b45c88112cbd0a420328d64e7ba7002b31444e998424a2b15"
+  },
+  "copper.pdf": {
+    "title": "US Geological Survey Scientific Investigations Report 2010–5090–E: Sandstone Copper Assessment of the Chu-Sarysu Basin, Central Kazakhstan",
+    "url": "https://pubs.usgs.gov/sir/2010/5090/e/sir2010-5090e_text.pdf",
+    "sha256": "b9e96905c22a52d8e3b952f1f50d6a4a205b0c406bec0aa7467be623187ade14"
+  },
+  "meteor.pdf": {
+    "title": "US Geological Survey Open-File Report 2024–1062: Characterizing Meteor Crater Impact Melts Through Geochemistry and Textural Analysis",
+    "url": "https://pubs.usgs.gov/of/2024/1062/ofr20241062.pdf",
+    "sha256": "84cc6f571f19605f324b460b4905bbfe26e4d22b5449703d08d69d49b7d9c5cb"
+  },
+  "stibnite.pdf": {
+    "title": "US Geological Survey Open-File Report 94-443: Analytical results, sample locality map, geochemical maps, and histograms for samples from the Stibnite mill tailings pond, Stibnite, Valley County, Idaho",
+    "url": "https://pubs.usgs.gov/of/1994/0443/report.pdf",
+    "sha256": "6f041d87a60670ab4585ffb77675ae043a81a7e1236818e13af45b841f96711a"
+  },
+  "eng.traineddata": {
+    "title": "Tesseract English, tessdata_fast 4.1.0 (Apache-2.0)",
+    "url": "https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/4.1.0/eng.traineddata",
+    "sha256": "7d4322bd2a7749724879683fc3912cb542f19906c83bcc1a52132556427170b2"
+  }
+}
