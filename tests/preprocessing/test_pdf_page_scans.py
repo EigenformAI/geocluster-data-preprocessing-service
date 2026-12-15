@@ -38,6 +38,8 @@ def scan(path, *, inset=0, overlay=None, tiled=False, map_position=None):
             draw.text((30, 152), 'Fault', fill='black')
         if map_position == 'beside':
             draw.text((191, 60), 'N', fill='black')
+        if map_position == 'title':
+            draw.text((191, 20), 'N', fill='black')
         if map_position == 'above':
             draw.rectangle((5, 1, 190, 50), fill='#bca')
             draw.text((20, 15), 'North fault', fill='black')
@@ -119,7 +121,7 @@ def test_identical_scan_keeps_one_read_and_a_real_figure_description(tmp_path):
 @pytest.mark.parametrize('layout', [
     {'inset': 10}, {'inset': .1}, {'overlay': 'Figure 1. Survey area'}, {'overlay': 'Page 1'}, {'tiled': True},
     {'map_position': 'below'}, {'map_position': 'beside'},
-    {'map_position': 'above'}, {'map_position': 'annotation'},
+    {'map_position': 'above'}, {'map_position': 'annotation'}, {'map_position': 'title'},
 ])
 def test_distinct_figure_or_additional_ink_keeps_figure_read(tmp_path, layout):
     reader = Reader()

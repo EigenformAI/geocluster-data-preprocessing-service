@@ -4,7 +4,6 @@ import json
 import math
 import re
 from importlib.metadata import version
-from itertools import groupby
 from pathlib import Path
 from typing import Protocol
 
@@ -55,23 +54,34 @@ def _covers_table_sheet(image, transcript):
         return False
     left, top, right, bottom = tables[0]["bounds"]
     start, end = math.floor(top * image.height / 1000), math.ceil(bottom * image.height / 1000)
-    # The same gaps must separate the columns in every row. A separate
-    # annotation or a third column can otherwise hide in an existing text band.
     x0, x1 = math.floor(left * image.width / 1000), math.ceil(right * image.width / 1000)
     with ImageChops.invert(image) as ink:
         _, y = ink.getprojection()
-        with ink.crop((0, start, image.width, end)) as table:
-            x, _ = table.getprojection()
-    if any(x[:x0]) or any(x[x1:]) or any(y[end:]):
-        return False
-    # Reject tall graphics masquerading as a single line, even above the table.
-    heights = [sum(run) for mark, run in groupby(y) if mark]
-    if len(heights) != len(lines) or max(heights) > 2 * min(heights):
-        return False
-    if sum(1 for mark, _ in groupby(y[start:end]) if mark) != len(rows):
-        return False
-    gaps = [len(list(run)) for mark, run in groupby(bytes(x).strip(b"\0")) if not mark]
-    return sum(gap >= min(heights) for gap in gaps) == columns - 1
+        bands = []
+        for match in re.finditer(rb"\x01+", bytes(y)):
+            if len(bands) == len(lines):
+                return False
+            bands.append(match.span())
+        if len(bands) != len(lines):
+            return False
+        heights = [b - a for a, b in bands]
+        line_height = min(heights)
+        if max(heights) > 2 * line_height:
+            return False
+        # Check each line separately: a detached annotation on one row can
+        # disappear in a projection across the whole table. Include the title.
+        for i, (a, b) in enumerate(bands):
+            title = i == 0 and len(lines) > len(rows)
+            if (title and b > start) or (not title and (a < start or b > end)):
+                return False
+            with ink.crop((0, a, image.width, b)) as line:
+                x, _ = line.getprojection()
+            if not title and (any(x[:x0]) or any(x[x1:])):
+                return False
+            gaps = re.finditer(rb"\x00+", bytes(x).strip(b"\0"))
+            if sum(g.end() - g.start() >= line_height for g in gaps) != (0 if title else columns - 1):
+                return False
+    return True
 
 
 class FigureDetector(Protocol):
