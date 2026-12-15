@@ -260,16 +260,32 @@ class PDFRecovery:
         self.discovery["inspectedPages"] += 1
         return True
 
-    def reuse_figure(self, identity):
+    def restore_figure(self, figure):
+        """A completed description does not need repeating when only OCR failed, and vice versa."""
+        identity = figure["id"]
         previous = next((f for f in self.previous.get("figures", []) if f["id"] == identity), None)
-        if not previous or self.units.get(identity + ":figure-ocr", {}).get("state") != "completed":
-            return None, False
-        complete = (self.units.get(identity + ":figure-description", {}).get("state") == "completed"
-                    or not self.figure_descriptions)
-        return copy.deepcopy(previous), complete
+        if not previous:
+            return False, False
+        ocr = self.units.get(identity + ":figure-ocr", {}).get("state") == "completed"
+        description = self.units.get(identity + ":figure-description", {}).get("state") == "completed"
+        if ocr or description:
+            figure["imagePath"] = previous["imagePath"]
+        if ocr:
+            for key in ("ocrPath", "ocrStatus", "ocrModel", "ocrSource"):
+                if key in previous:
+                    figure[key] = previous[key]
+        else:
+            self.discard_products(f"figures/{identity}.ocr.txt", f"figures/{identity}.ocr.response.txt")
+        if description:
+            figure.update(interpretationPath=previous["interpretationPath"], interpretationStatus="succeeded")
+        else:
+            self.discard_products(f"figures/{identity}.interpretation.txt")
+        return ocr, description
 
     def begin_page(self, page):
         self.page = page
+        self.page_image = None
+        self.forced = self.policy["geometry"] == "force" or page in self.policy["forcePages"]
         self.candidates = []
         self.base_words = []
         self.images = []
@@ -321,12 +337,21 @@ class PDFRecovery:
     def replace_product(self, path):
         self.result["products"][:] = [p for p in self.result["products"] if p["path"] != path]
 
+    def discard_products(self, *paths):
+        for path in paths:
+            self.replace_product(path)
+            (self.output / path).unlink(missing_ok=True)
+
     def reused_ocr(self, record):
         unit = self.units[f"p{self.page:04d}:page-ocr"]
         if unit["state"] != "completed":
             return False
         path = f"text/page_{self.page:04d}.ocr.txt"
         record.update(ocrStatus="succeeded", ocrPath=path if path in unit["evidencePaths"] else None)
+        self.page_image = next((p for p in self.result["products"] if p["kind"] == "page-image"
+                                and p["path"] in unit["evidencePaths"] and p.get("render")), None)
+        if unit.get("jointFigureOcr"):
+            record["jointFigureOcr"] = True
         return True
 
     def add(self, candidate):
@@ -360,7 +385,7 @@ class PDFRecovery:
         if any(c["method"] == "native-text-layer" for c in self.candidates):
             return
         self.check_work()
-        forced = self.policy["geometry"] == "force" or self.page in self.policy["forcePages"]
+        forced = self.forced
         for table in page.find_tables():
             rows = table.extract() or []
             if rows:
@@ -586,10 +611,13 @@ class PDFRecovery:
             self.check_work()
             if self.policy["maxModelCalls"] is not None and self.calls >= self.policy["maxModelCalls"]:
                 raise ServiceError("TABLE_CALL_BUDGET", "Table call cap exhausted before scouting.")
-            rendered = self.renderer.render(self.page - 1, self.output / path, media_box=page.page_obj.mediabox)
             source = {"page": self.page, "bounds": bounds(page, page.bbox)}
+            if self.page_image:
+                path, rendered = self.page_image["path"], self.page_image["render"]
+            else:
+                rendered = self.renderer.render(self.page - 1, self.output / path, media_box=page.page_obj.mediabox)
+                self.adopt_product(path, "table-image", source=source, render=rendered)
             unit.update(render=rendered, source=source, evidencePaths=[path])
-            self.adopt_product(path, "table-image", source=source, render=rendered)
             text, model = self.model("table-scout", {"page": self.page}, path, SCOUT_PROMPT, unit)
             unit["model"] = model
             self.replace_product(raw)
@@ -736,13 +764,14 @@ class PDFRecovery:
         existing = next((p for p in self.result["products"] if p["path"] == path), None)
         if existing:
             existing.update(kind=kind, mediaType="image/png", **extra)
-        else:
-            product(self.result, path, kind, "image/png", **extra)
+            return existing
+        product(self.result, path, kind, "image/png", **extra)
+        return self.result["products"][-1]
 
     def resolve_page(self, page, ocr_inspected):
         self.media_box = list(page.page_obj.mediabox)
         work_available = self.available()
-        force = self.page in self.policy["forcePages"] or self.policy["geometry"] == "force"
+        force = self.forced
         groups = self.groups()
         reasons = []
         if force:
@@ -1274,8 +1303,12 @@ class PDFRecovery:
         for kind, status, key in (("figure-ocr", "ocrStatus", "ocrPath"), ("figure-description", "interpretationStatus", "interpretationPath")):
             state = figure.get(status, "not_processed")
             paths = [figure[k] for k in ("imagePath", key) if figure.get(k)]
-            self.unit(figure["id"] + ":" + kind, kind, figure["source"]["page"],
-                      dependencies=[f"p{figure['source']['page']:04d}:figure-detection"], paths=paths,
+            dependencies = [f"p{self.page:04d}:figure-detection"]
+            shared = kind == "figure-ocr" and figure.get("ocrSource") == "page-ocr"
+            if shared:
+                dependencies.append(f"p{self.page:04d}:page-ocr")
+            self.unit(figure["id"] + ":" + kind, kind, self.page,
+                      dependencies=dependencies, paths=paths, **({"ocrSource": "page-ocr"} if shared else {}),
                       state="completed" if state == "succeeded" else "not_applicable" if state == "not_applicable" else "pending" if state == "pending" else "failed")
 
     def end_page(self, record):
@@ -1296,6 +1329,8 @@ class PDFRecovery:
             paths = [p["path"] for p in self.result["products"] if p.get("source", {}).get("page") == self.page and
                      p["kind"] in ({"page-image", "page-ocr", "page-ocr-response"} if kind == "page-ocr" else {"figure-detection"})]
             unit.update(evidencePaths=paths)
+            if kind == "page-ocr" and record.get("jointFigureOcr"):
+                unit["jointFigureOcr"] = True
             status = record.get("ocrStatus") if kind == "page-ocr" else record.get("figureDetectionStatus", "failed")
             unit["state"] = "completed" if status == "succeeded" else "not_applicable" if status is None else "pending" if status == "pending" else "failed"
             if status == "pending":

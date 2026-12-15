@@ -4,6 +4,7 @@ import json
 import math
 import re
 from importlib.metadata import version
+from itertools import groupby
 from pathlib import Path
 from typing import Protocol
 
@@ -22,6 +23,55 @@ from .common import (
 from .pdf_common import bounds, has_content, raise_if_fatal
 from .pdf_recovery import PDFRecovery
 from .transcription import envelope
+
+FIGURE_TEXT = (
+    "Include legends, axes, annotations, numbers and units. Copy only characters you can actually read; "
+    "do not infer names or numbers from context or prior knowledge. Preserve original spelling, punctuation, "
+    "and numeric precision. Mark uncertain spans [uncertain: ...] and illegible spans [unreadable]; do not guess. "
+)
+
+
+def _single_raster(page):
+    if len(page.images) != 1 or page.chars or page.edges or page.curves or page.page_obj.annots:
+        return False
+    image = page.images[0]
+    return (image["x0"], image["top"], image["x1"], image["bottom"]) == tuple(page.bbox)
+
+
+def _covers_table_sheet(image, transcript):
+    """Veto joint OCR for missing rows or unexplained ink, including maps with inset tables."""
+    from PIL import ImageChops
+
+    text, tables = transcript["text"], transcript["tables"]
+    if len(tables) != 1 or "bounds" not in tables[0] or "[unreadable]" in text or "[uncertain:" in text:
+        return False
+    rows = tables[0]["rows"]
+    if len(rows) < 2 or any(len(row) < 2 or not all(map(has_content, row)) for row in rows):
+        return False
+    lines = [line.split() for line in text.splitlines() if line.strip()]
+    # One table, optionally headed by a title. Do not normalize numbers or punctuation.
+    if len(lines) - len(rows) not in (0, 1) or lines[-len(rows):] != [" ".join(row).split() for row in rows]:
+        return False
+    left, top, right, bottom = tables[0]["bounds"]
+    start, end = math.floor(top * image.height / 1000), math.ceil(bottom * image.height / 1000)
+    # Limit temporary images to strips, even at the render pixel limit.
+    x0, x1 = math.floor(left * image.width / 1000), math.ceil(right * image.width / 1000)
+    y = bytearray()
+    for offset in range(0, image.height, 128):
+        box = (0, offset, image.width, min(offset + 128, image.height))
+        with image.crop(box) as strip, ImageChops.invert(strip) as ink:
+            y.extend(ink.getprojection()[1])
+            lo, hi = max(start - offset, 0), min(end - offset, strip.height)
+            if lo < hi:
+                with ink.crop((0, lo, strip.width, hi)) as table:
+                    extent = table.getbbox()
+                if extent and (extent[0] < x0 or extent[2] > x1):
+                    return False
+    # Require clear white margins on either side of the table, one separated
+    # band of ink per transcribed line, and no marks below the last row.
+    return (not any(y[end:])
+            and sum(1 for mark, _ in groupby(y) if mark) == len(lines)
+            and sum(1 for mark, _ in groupby(y[start:end]) if mark) == len(rows))
 
 
 class FigureDetector(Protocol):
@@ -144,11 +194,25 @@ class Renderer:
         finally:
             page.close()
 
+    @staticmethod
+    def _rectangle(bbox, width, height, scale):
+        return (max(0, math.floor(bbox[0] * scale)), max(0, math.floor(bbox[1] * scale)),
+                min(width, math.ceil(bbox[2] * scale)), min(height, math.ceil(bbox[3] * scale)))
+
+    def whole_page(self, source, page_image):
+        if not page_image or page_image.get("source") != source:
+            return False
+        render = page_image["render"]
+        width, height = render["width"], render["height"]
+        return self._rectangle(source["bounds"]["bbox"], width, height, render["pixelsPerPoint"]) == (0, 0, width, height)
+
+    def covers_table_sheet(self, page_index, transcript):
+        return self.cached is not None and self.cached[0] == page_index and _covers_table_sheet(self.cached[1], transcript)
+
     def render(self, page_index: int, target: Path, bbox=None, media_box=None):
         image, scale = self._page_image(page_index, media_box)
         if bbox is not None:
-            rectangle = (max(0, math.floor(bbox[0] * scale)), max(0, math.floor(bbox[1] * scale)),
-                         min(image.width, math.ceil(bbox[2] * scale)), min(image.height, math.ceil(bbox[3] * scale)))
+            rectangle = self._rectangle(bbox, image.width, image.height, scale)
             if rectangle[0] >= rectangle[2] or rectangle[1] >= rectangle[3]:
                 raise ServiceError("INVALID_INPUT", "Figure bounds do not intersect the rendered page.")
             image = image.crop(rectangle)
@@ -178,7 +242,10 @@ class Renderer:
     def white_crop(self, page_index, page, box):
         image, scale = self._page_image(page_index, page.page_obj.mediabox)
         x, y, right, bottom = (value * scale for value in box)
-        with image.crop((math.floor(x), math.floor(y), math.ceil(right), math.ceil(bottom))) as crop:
+        rect = math.floor(x), math.floor(y), math.ceil(right), math.ceil(bottom)
+        if rect == (0, 0, image.width, image.height):
+            return all(low == 255 for low, _ in image.getextrema())
+        with image.crop(rect) as crop:
             return all(low == 255 for low, _ in crop.getextrema())
 
     def close(self):
@@ -266,7 +333,7 @@ class Renderer:
 
 class PDFAdapter:
     extensions = (".pdf",)
-    version = "6"
+    version = "7"
 
     def __init__(self, figure_detector: FigureDetector | None = None):
         self.figure_detector = figure_detector
@@ -411,17 +478,20 @@ class PDFAdapter:
                     if needs_ocr and not recovery.reused_ocr(page_record):
                         image_path = f"text/page_{page_number:04d}.png"
                         ocr_path = f"text/page_{page_number:04d}.ocr.txt"
+                        raw_path = f"text/page_{page_number:04d}.ocr.response.txt"
                         # An explicit re-read invalidates copied accepted text.
                         # A failed new answer must not republish a parent's text.
-                        recovery.replace_product(ocr_path)
-                        (output_dir / ocr_path).unlink(missing_ok=True)
+                        recovery.discard_products(ocr_path, raw_path)
                         try:
                             recovery.check_work()
                             rendered = renderer.render(page_number - 1, output_dir / image_path, media_box=page.page_obj.mediabox)
-                            recovery.adopt_product(image_path, "page-image", source=source, render=rendered)
+                            recovery.page_image = recovery.adopt_product(image_path, "page-image", source=source, render=rendered)
+                            joint = (type(detector) is NativeFigureDetector and page_record["nativeStatus"] == "succeeded"
+                                     and not recovery.forced and _single_raster(page))
                             transcription, model = call_model("page-ocr", source, image_path,
                                 'Transcribe all visible text, preserving numbers and uncertain/unreadable spans. '
-                                'Return only a JSON object, without Markdown fences or commentary: '
+                                + (FIGURE_TEXT if joint else "")
+                                + 'Return only a JSON object, without Markdown fences or commentary: '
                                  '{"text":"...","tables":[{"bounds":[0,0,1000,1000],"rows":[["cell",null]]}]}. '
                                  'Bounds are normalized 0..1000 coordinates in this input image, top-left origin. '
                                 'Use text "" if no text is visible and tables [] if no table is visible. '
@@ -429,7 +499,7 @@ class PDFAdapter:
                                 'including numbers with their original spelling; use "" for an empty cell, null for an unavailable cell, '
                                 'and [unreadable] within strings for unreadable spans. Mark doubtful readings [uncertain: ...]. '
                                  'Do not infer names or numbers from context or prior knowledge. Do not interpret or correct values.',
-                                 raw_path=f"text/page_{page_number:04d}.ocr.response.txt")
+                                 raw_path=raw_path)
                             structured = envelope(transcription, page=True, limits=limits,
                                                   remaining_rows=limits['rows'] - sum(t['rows'] for t in result['tables']))
                             for table in structured["tables"]:
@@ -439,6 +509,8 @@ class PDFAdapter:
                             recovery.replace_product(ocr_path)
                             if has_content(text_ocr):
                                 write_text(result, output_dir, ocr_path, text_ocr, "page-ocr", source=source, method="model-transcription", model=model)
+                                if joint and renderer.covers_table_sheet(page_number - 1, structured):
+                                    page_record["jointFigureOcr"] = True
                         except Exception as exc:  # noqa: BLE001 — model/render failure is a per-page outcome
                             page_ok = False
                             page_record["ocrStatus"] = interrupted(exc, page_number, "PAGE_OCR_FAILED", f"OCR on page {page_number} failed; native evidence is retained.")
@@ -482,36 +554,28 @@ class PDFAdapter:
                         if candidate.get("excluded"):
                             continue
                         figure_id = f"figure_p{page_number:04d}_{figure_index:04d}"
-                        previous_figure, figure_complete = recovery.reuse_figure(figure_id)
-                        if figure_complete:
-                            result["figures"].append(previous_figure)
-                            continue
                         figure_source = {"page": page_number, "bounds": bounds(page, candidate["bbox"])}
                         figure = {"id": figure_id, "source": figure_source, "caption": candidate.get("caption"),
                                   "detection": candidate["method"], "outcome": "succeeded", "ocrStatus": "failed",
                                   "imagePath": None, "ocrPath": None, "interpretationPath": None}
-                        reuse_ocr = previous_figure is not None
-                        if reuse_ocr:
-                            figure.update(previous_figure)
-                            figure["outcome"] = "succeeded"
+                        reuse_ocr, reuse_description = recovery.restore_figure(figure)
                         result["figures"].append(figure)
-                        if not reuse_ocr:
-                            ocr_path = f"figures/{figure_id}.ocr.txt"
-                            recovery.replace_product(ocr_path)
-                            (output_dir / ocr_path).unlink(missing_ok=True)
-                        image_path = f"figures/{figure_id}.png"
                         try:
                             if not reuse_ocr:
                                 recovery.check_work()
-                                rendered = renderer.render(page_number - 1, output_dir / image_path, figure_source["bounds"]["bbox"], page.page_obj.mediabox)
-                                recovery.replace_product(image_path)
-                                product(result, image_path, "figure-image", "image/png", source=figure_source, figureId=figure_id, render=rendered)
-                                figure["imagePath"] = image_path
-                                ocr, model = call_model("figure-ocr", figure_source | {"figureId": figure_id}, image_path,
-                                    "Transcribe visible figure text, including legends, axes, annotations, numbers and units. "
-                                    "Copy only characters you can actually read; do not infer names or numbers from context or prior knowledge. "
-                                    "Preserve original spelling, punctuation, and numeric precision. Mark uncertain spans [uncertain: ...] "
-                                    'and illegible spans [unreadable]; do not guess. Return only a JSON object {"text":"..."}, '
+                                if type(detector) is NativeFigureDetector and renderer.whole_page(figure_source, recovery.page_image):
+                                    figure["imagePath"] = recovery.page_image["path"]
+                                    if page_record.get("jointFigureOcr") and candidate["method"] == "embedded-image":
+                                        figure.update(ocrStatus="succeeded", ocrPath=page_record["ocrPath"], ocrSource="page-ocr")
+                                elif not figure["imagePath"]:
+                                    image_path = f"figures/{figure_id}.png"
+                                    rendered = renderer.render(page_number - 1, output_dir / image_path, figure_source["bounds"]["bbox"], page.page_obj.mediabox)
+                                    recovery.adopt_product(image_path, "figure-image", source=figure_source, figureId=figure_id, render=rendered)
+                                    figure["imagePath"] = image_path
+                            if figure["ocrStatus"] != "succeeded":
+                                ocr, model = call_model("figure-ocr", figure_source | {"figureId": figure_id}, figure["imagePath"],
+                                    "Transcribe visible figure text. " + FIGURE_TEXT +
+                                    'Return only a JSON object {"text":"..."}, '
                                     'without Markdown fences, extra fields or commentary. Use text "" if no text is visible. '
                                     "Do not describe, interpret, normalize or invent content.",
                                     raw_path=f"figures/{figure_id}.ocr.response.txt")
@@ -527,10 +591,12 @@ class PDFAdapter:
                             figure["outcome"] = "partial"
                             page_ok = False
                             figure["ocrStatus"] = interrupted(exc, page_number, "FIGURE_OCR_FAILED", f"OCR for {figure_id} failed; the detected figure record is retained.")
-                        if profile.get("options", {}).get("figureDescriptions", True):
+                        if not recovery.figure_descriptions:
+                            figure["interpretationStatus"] = "not_applicable"
+                        elif not reuse_description:
                             if figure["imagePath"]:
                                 try:
-                                    interpretation, model = call_model("figure-description", figure_source | {"figureId": figure_id}, image_path,
+                                    interpretation, model = call_model("figure-description", figure_source | {"figureId": figure_id}, figure["imagePath"],
                                         "Provide a concise factual interpretation of this figure. Distinguish observation from uncertainty. "
                                         "Return plain text in at most 120 words. This is an interpretation, not a transcription of its visible text.")
                                     path = f"figures/{figure_id}.interpretation.txt"
@@ -546,8 +612,6 @@ class PDFAdapter:
                                 else:
                                     figure["interpretationStatus"] = "not_processed"
                                     finding(result, "FIGURE_IMAGE_UNAVAILABLE", f"Interpretation for {figure_id} could not run because its image is unavailable.", sourcePages=[page_number])
-                        else:
-                            figure["interpretationStatus"] = "not_applicable"
                         recovery.figure_units(figure)
                     if not page_ok:
                         page_record["outcome"] = "partial"

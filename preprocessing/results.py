@@ -364,8 +364,10 @@ def make_manifest(job, extraction, output):
         invalid('Stage outcomes are missing or invalid.')
     success = all(not stage.get('required', True) or stage['state'] == 'completed' or
                   (stage['state'] == 'not_applicable' and stage.get('reason')) for stage in extraction['stages'])
-    usable = any(item['kind'] in {'typed-table', 'document-text', 'page-text', 'page-ocr', 'figure-image', 'table-image'}
-                 and item['bytes'] for item in products)
+    figure_images = {figure.get('imagePath') for figure in extraction['figures']}
+    usable = any(item['bytes'] and (
+        item['kind'] in {'typed-table', 'document-text', 'page-text', 'page-ocr', 'figure-image', 'table-image'}
+        or (item['kind'] == 'page-image' and item['path'] in figure_images)) for item in products)
     archive = extraction['provenance'].get('adapter') == 'archive'
     if archive:
         inventory = by_path.get('archive/inventory.json')
