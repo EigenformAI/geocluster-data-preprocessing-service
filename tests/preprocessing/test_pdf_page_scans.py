@@ -38,6 +38,11 @@ def scan(path, *, inset=0, overlay=None, tiled=False, map_position=None):
             draw.text((30, 152), 'Fault', fill='black')
         if map_position == 'beside':
             draw.text((191, 60), 'N', fill='black')
+        if map_position == 'above':
+            draw.rectangle((5, 1, 190, 50), fill='#bca')
+            draw.text((20, 15), 'North fault', fill='black')
+        if map_position == 'annotation':
+            draw.text((160, 100), '01', fill='black')
         if tiled:
             for x in (0, 100):
                 pdf.drawImage(ImageReader(image.crop((x, 0, x + 100, 250))), x, 0, 100, 250)
@@ -114,6 +119,7 @@ def test_identical_scan_keeps_one_read_and_a_real_figure_description(tmp_path):
 @pytest.mark.parametrize('layout', [
     {'inset': 10}, {'inset': .1}, {'overlay': 'Figure 1. Survey area'}, {'overlay': 'Page 1'}, {'tiled': True},
     {'map_position': 'below'}, {'map_position': 'beside'},
+    {'map_position': 'above'}, {'map_position': 'annotation'},
 ])
 def test_distinct_figure_or_additional_ink_keeps_figure_read(tmp_path, layout):
     reader = Reader()
@@ -136,6 +142,22 @@ def test_page_image_alone_does_not_replace_figure_read(tmp_path, page):
     assert figure['imagePath'] == 'text/page_0001.png'
     assert (tmp_path / 'out' / figure['ocrPath']).read_text() == reader.figure
     assert result['outcome'] == ('partial' if page == 'bad response' else 'succeeded')
+
+
+def test_conflicting_independent_table_read_keeps_figure_read(tmp_path):
+    class Conflict(Reader):
+        def model(self, operation, refs):
+            result = super().model(operation, refs)
+            if operation['kind'] == 'table-confirmation':
+                result['text'] = result['text'].replace('1.2300', '9.2300')
+            return result
+
+    profile = default_profile()
+    profile['options']['tableRecovery']['maxAdditionalPasses'] = 0
+    reader = Conflict()
+    result = publish(tmp_path, reader, profile=profile)
+    assert result['tables'][0]['confirmation']['state'] == 'unresolved'
+    assert reader.calls[-2:] == ['figure-ocr', 'figure-description']
 
 
 def test_textless_page_still_publishes_the_detected_figure_without_descriptions(tmp_path):

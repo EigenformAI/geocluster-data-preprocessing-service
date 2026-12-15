@@ -56,8 +56,11 @@ units. The following conditions limit reuse:
   rows and two populated cells per row. The text repeats the complete rows
   in order, with at most one title line. Whitespace can vary. Missing cells
   and marked uncertainty require a separate figure read.
-- The render has one band of ink per line. Marks beside the table or below
-  it, and extra bands such as a map under the table, prevent reuse.
+- The render has one band of ink per line and a clear gap between columns.
+  Extra bands, a band more than twice as tall as another, and marks beside
+  or below the table prevent reuse.
+- A separate table confirmation agrees with the page reading. Missing,
+  disabled, pending, or disputed confirmation requires a separate figure read.
 
 These checks cannot prove a model read every label. For example, marks can
 overlap a line of text. `forcePages` or `geometry: "force"` requests separate

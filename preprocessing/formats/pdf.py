@@ -46,7 +46,8 @@ def _covers_table_sheet(image, transcript):
     if len(tables) != 1 or "bounds" not in tables[0] or "[unreadable]" in text or "[uncertain:" in text:
         return False
     rows = tables[0]["rows"]
-    if len(rows) < 2 or any(len(row) < 2 or not all(map(has_content, row)) for row in rows):
+    columns = len(rows[0])
+    if len(rows) < 2 or columns < 2 or any(len(row) != columns or not all(map(has_content, row)) for row in rows):
         return False
     lines = [line.split() for line in text.splitlines() if line.strip()]
     # One table, optionally headed by a title. Do not normalize numbers or punctuation.
@@ -54,24 +55,23 @@ def _covers_table_sheet(image, transcript):
         return False
     left, top, right, bottom = tables[0]["bounds"]
     start, end = math.floor(top * image.height / 1000), math.ceil(bottom * image.height / 1000)
-    # Limit temporary images to strips, even at the render pixel limit.
+    # The same gaps must separate the columns in every row. A separate
+    # annotation or a third column can otherwise hide in an existing text band.
     x0, x1 = math.floor(left * image.width / 1000), math.ceil(right * image.width / 1000)
-    y = bytearray()
-    for offset in range(0, image.height, 128):
-        box = (0, offset, image.width, min(offset + 128, image.height))
-        with image.crop(box) as strip, ImageChops.invert(strip) as ink:
-            y.extend(ink.getprojection()[1])
-            lo, hi = max(start - offset, 0), min(end - offset, strip.height)
-            if lo < hi:
-                with ink.crop((0, lo, strip.width, hi)) as table:
-                    extent = table.getbbox()
-                if extent and (extent[0] < x0 or extent[2] > x1):
-                    return False
-    # Require clear white margins on either side of the table, one separated
-    # band of ink per transcribed line, and no marks below the last row.
-    return (not any(y[end:])
-            and sum(1 for mark, _ in groupby(y) if mark) == len(lines)
-            and sum(1 for mark, _ in groupby(y[start:end]) if mark) == len(rows))
+    with ImageChops.invert(image) as ink:
+        _, y = ink.getprojection()
+        with ink.crop((0, start, image.width, end)) as table:
+            x, _ = table.getprojection()
+    if any(x[:x0]) or any(x[x1:]) or any(y[end:]):
+        return False
+    # Reject tall graphics masquerading as a single line, even above the table.
+    heights = [sum(run) for mark, run in groupby(y) if mark]
+    if len(heights) != len(lines) or max(heights) > 2 * min(heights):
+        return False
+    if sum(1 for mark, _ in groupby(y[start:end]) if mark) != len(rows):
+        return False
+    gaps = [len(list(run)) for mark, run in groupby(bytes(x).strip(b"\0")) if not mark]
+    return sum(gap >= min(heights) for gap in gaps) == columns - 1
 
 
 class FigureDetector(Protocol):
@@ -510,7 +510,7 @@ class PDFAdapter:
                             if has_content(text_ocr):
                                 write_text(result, output_dir, ocr_path, text_ocr, "page-ocr", source=source, method="model-transcription", model=model)
                                 if joint and renderer.covers_table_sheet(page_number - 1, structured):
-                                    page_record["jointFigureOcr"] = True
+                                    page_record["canShareFigureText"] = True
                         except Exception as exc:  # noqa: BLE001 — model/render failure is a per-page outcome
                             page_ok = False
                             page_record["ocrStatus"] = interrupted(exc, page_number, "PAGE_OCR_FAILED", f"OCR on page {page_number} failed; native evidence is retained.")
@@ -565,7 +565,8 @@ class PDFAdapter:
                                 recovery.check_work()
                                 if type(detector) is NativeFigureDetector and renderer.whole_page(figure_source, recovery.page_image):
                                     figure["imagePath"] = recovery.page_image["path"]
-                                    if page_record.get("jointFigureOcr") and candidate["method"] == "embedded-image":
+                                    if (page_record.get("canShareFigureText") and candidate["method"] == "embedded-image"
+                                            and recovery.agreed_ocr_table()):
                                         figure.update(ocrStatus="succeeded", ocrPath=page_record["ocrPath"], ocrSource="page-ocr")
                                 elif not figure["imagePath"]:
                                     image_path = f"figures/{figure_id}.png"

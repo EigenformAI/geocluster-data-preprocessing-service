@@ -350,9 +350,13 @@ class PDFRecovery:
         record.update(ocrStatus="succeeded", ocrPath=path if path in unit["evidencePaths"] else None)
         self.page_image = next((p for p in self.result["products"] if p["kind"] == "page-image"
                                 and p["path"] in unit["evidencePaths"] and p.get("render")), None)
-        if unit.get("jointFigureOcr"):
-            record["jointFigureOcr"] = True
+        if unit.get("canShareFigureText"):
+            record["canShareFigureText"] = True
         return True
+
+    def agreed_ocr_table(self):
+        tables = self.page_tables + [t for t in self.result["tables"] if t["source"]["page"] == self.page]
+        return len(tables) == 1 and tables[0]["confirmation"] == {"state": "agreed", "basis": "ocr-vision"}
 
     def add(self, candidate):
         self.candidates.append(candidate)
@@ -1329,8 +1333,8 @@ class PDFRecovery:
             paths = [p["path"] for p in self.result["products"] if p.get("source", {}).get("page") == self.page and
                      p["kind"] in ({"page-image", "page-ocr", "page-ocr-response"} if kind == "page-ocr" else {"figure-detection"})]
             unit.update(evidencePaths=paths)
-            if kind == "page-ocr" and record.get("jointFigureOcr"):
-                unit["jointFigureOcr"] = True
+            if kind == "page-ocr" and record.get("canShareFigureText"):
+                unit["canShareFigureText"] = True
             status = record.get("ocrStatus") if kind == "page-ocr" else record.get("figureDetectionStatus", "failed")
             unit["state"] = "completed" if status == "succeeded" else "not_applicable" if status is None else "pending" if status == "pending" else "failed"
             if status == "pending":
