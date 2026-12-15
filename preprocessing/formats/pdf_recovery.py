@@ -108,6 +108,32 @@ def _has_values(rows):
     return any(has_content(value) for row in rows for value in row)
 
 
+# pdfplumber treats a half-turn as horizontal. Read along the glyph axes
+# but emit ordinary logical text, not a reproduction of the physical layout.
+_HALF_TURN_TEXT = {"char_dir": "rtl", "line_dir": "btt", "char_dir_render": "ltr", "line_dir_render": "ttb"}
+
+
+def _half_turn(char):
+    matrix = char.get("matrix")
+    if not matrix or not char.get("upright"):
+        return False
+    a, b, c, d = matrix[:4]
+    return a < 0 and d < 0 and abs(b) <= -a * 1e-6 and abs(c) <= -d * 1e-6
+
+
+def _upside_down(page, box):
+    """Require unanimous visible text in the region, using Table.extract's midpoint rule."""
+    left, top, right, bottom = box
+    found = False
+    for char in page.chars:
+        if (left <= (char["x0"] + char["x1"]) / 2 < right and top <= (char["top"] + char["bottom"]) / 2 < bottom
+                and has_content(char["text"])):
+            if not _half_turn(char):
+                return False
+            found = True
+    return found
+
+
 def _blank_grid(page, table, rows):
     """Only discard empty ruling geometry. Images and outlined glyphs need vision."""
     if _has_values(rows):
@@ -272,6 +298,7 @@ class PDFRecovery:
         self.page = page
         self.candidates = []
         self.base_words = []
+        self.ruled_tables = None
         self.images = []
         self.blank_images = set()
         self.exclusions = []
@@ -342,6 +369,25 @@ class PDFRecovery:
         if not any(p["path"] == self.candidate_path for p in self.result["products"]):
             product(self.result, self.candidate_path, "table-candidates", "application/x-ndjson", source={"page": self.page})
 
+    def native_words(self, page):
+        if not any(_half_turn(char) for char in page.chars):
+            return page.extract_words()
+
+        # Discover once, before word IDs are written. Keep the same occurrences
+        # and physical boxes; only reread words wholly inside an inverted grid.
+        self.ruled_tables = [(table, _upside_down(page, table.bbox)) for table in page.find_tables()]
+        inverted = [table.bbox for table, turned in self.ruled_tables if turned]
+        if not inverted:
+            return page.extract_words()
+        from pdfplumber.utils import extract_text
+
+        words = page.extract_words(return_chars=True)
+        for word in words:
+            box = [word["x0"], word["top"], word["x1"], word["bottom"]]
+            if any(_contains(region, box) for region in inverted):
+                word["text"] = extract_text(word["chars"], **_HALF_TURN_TEXT)
+        return words
+
     def words(self, page, number):
         evidence = self.output / f"text/page_{number:04d}.json"
         if self.units[f"p{number:04d}:native"]["state"] == "completed" and evidence.is_file():
@@ -349,8 +395,23 @@ class PDFRecovery:
         else:
             self.check_work()
             self.base_words = word_occurrences(number, [{"text": w["text"], "bbox": [w["x0"] - page.bbox[0],
-                w["top"] - page.bbox[1], w["x1"] - page.bbox[0], w["bottom"] - page.bbox[1]]} for w in page.extract_words()])
+                w["top"] - page.bbox[1], w["x1"] - page.bbox[0], w["bottom"] - page.bbox[1]]} for w in self.native_words(page)])
         return self.base_words
+
+    def ruled_candidate(self, page, table, words, inverted, *, exclude_blank=False):
+        rows = table.extract(**(_HALF_TURN_TEXT if inverted else {}))
+        if not rows:
+            return None
+        if exclude_blank and _blank_grid(page, table, rows):
+            self.exclusions.append({"reason": "empty-rulings", "bounds": bounds(page, table.bbox),
+                                    "rows": len(rows), "columns": max(map(len, rows))})
+            return None
+        cells = [[None if cell is None else bounds(page, cell)["bbox"] for cell in row.cells] for row in table.rows]
+        candidate = candidate_from_rows(self.next_id(), self.page, bounds(page, table.bbox), rows,
+                                        "native-text-layer", cell_bounds=cells, words=words)
+        if inverted:
+            candidate["orientation"] = 180
+        return candidate
 
     def native(self, page, words):
         self.media_box = list(page.page_obj.mediabox)
@@ -361,16 +422,12 @@ class PDFRecovery:
             return
         self.check_work()
         forced = self.policy["geometry"] == "force" or self.page in self.policy["forcePages"]
-        for table in page.find_tables():
-            rows = table.extract() or []
-            if rows:
-                if not forced and _blank_grid(page, table, rows):
-                    self.exclusions.append({"reason": "empty-rulings", "bounds": bounds(page, table.bbox),
-                                            "rows": len(rows), "columns": max(map(len, rows))})
-                    continue
-                cells = [[None if cell is None else bounds(page, cell)["bbox"] for cell in row.cells] for row in table.rows]
-                self.add(candidate_from_rows(self.next_id(), self.page, bounds(page, table.bbox), rows,
-                                             "native-text-layer", cell_bounds=cells, words=words))
+        tables = self.ruled_tables if self.ruled_tables is not None else [(table, False) for table in page.find_tables()]
+        self.ruled_tables = None
+        for table, inverted in tables:
+            candidate = self.ruled_candidate(page, table, words, inverted, exclude_blank=not forced)
+            if candidate:
+                self.add(candidate)
         if self.policy["geometry"] != "off":
             # Alternate horizontal text rules use the native vertical grid and
             # bounded crops. This avoids losing outer columns to text extent.
@@ -632,13 +689,9 @@ class PDFRecovery:
                 crop_box = [max(page.bbox[0], box[0] + page.bbox[0] - 1), max(page.bbox[1], box[1] + page.bbox[1] - 1),
                             min(page.bbox[2], box[2] + page.bbox[0] + 1), min(page.bbox[3], box[3] + page.bbox[1] + 1)]
                 for table in page.crop(crop_box).find_tables():
-                    rows = table.extract() or []
-                    if not rows:
-                        continue
-                    cells = [[None if cell is None else bounds(page, cell)["bbox"] for cell in row.cells] for row in table.rows]
-                    candidate = candidate_from_rows(self.next_id(), self.page, bounds(page, table.bbox), rows,
-                                                    "native-text-layer", cell_bounds=cells, words=self.base_words)
-                    candidates.append(candidate)
+                    candidate = self.ruled_candidate(page, table, self.base_words, _upside_down(page, table.bbox))
+                    if candidate:
+                        candidates.append(candidate)
                 if not candidates:
                     local_words = [w for w in self.base_words if _contains(box, w["bbox"])]
                     for proposal in propose_regions(local_words, self.page, min_rows=2):
@@ -662,7 +715,7 @@ class PDFRecovery:
             multiple_physical_regions = any(_intersection(_box(a["bounds"]), _box(b["bounds"])) == 0
                 for index, a in enumerate(candidates) for b in candidates[index + 1:])
             for candidate in candidates:
-                candidate.update(orientation=orientation, physicalRegionId=region_id, occurrenceBounds=box,
+                candidate.update(orientation=candidate.get("orientation", orientation), physicalRegionId=region_id, occurrenceBounds=box,
                                  relatedCandidateIds=[c["id"] for c in related + unlocated])
                 if multiple_physical_regions:
                     candidate["issues"].append({"kind": "scout-region-still-merges-tables"})
