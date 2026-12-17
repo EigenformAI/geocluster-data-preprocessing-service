@@ -389,6 +389,11 @@ def _alignment_lanes(bands, tolerance, min_rows):
                 else:
                     aligned.append([(x, r, word)])
         for lane in aligned:
+            if len(lane) >= 4:
+                widths = sorted(w["bbox"][2] - w["bbox"][0] for _, _, w in lane)
+                p75 = widths[int(len(widths) * 0.75)]
+                cap = max(40.0, p75 * 2.5)
+                lane = [item for item in lane if item[2]["bbox"][2] - item[2]["bbox"][0] <= cap]
             if len({r for _, r, _ in lane}) >= min_rows:
                 clusters.append({"ids": {w["id"] for _, _, w in lane},
                                  "left": min(w["bbox"][0] for _, _, w in lane),
@@ -650,12 +655,24 @@ def recover_geometry(candidate: dict, words=None, id: str | None = None, *,
     groups, ambiguous, supported_continuation = [], False, False
     occupancy = [_occupied(band, columns) for band in bands]
     anchor_rows = sum(1 in occupied and len(occupied) >= 2 for occupied in occupancy)
+    is_alignment = candidate["method"] == "text-alignment"
+    anchor_gaps = []
+    if is_alignment and anchor_rows >= 2:
+        prev_anchor = None
+        for bi, occ in enumerate(occupancy):
+            if 1 in occ and len(occ) >= 2:
+                if prev_anchor is not None and prev_anchor == bi - 1:
+                    anchor_gaps.append(_band_box(bands[bi])[0] - _band_box(bands[prev_anchor])[1])
+                prev_anchor = bi
+    median_anchor_gap = median(anchor_gaps) if anchor_gaps else None
     for band_index, band in enumerate(bands):
         top, bottom = _band_box(band)
         occupied = occupancy[band_index]
         continuation = False
         height = median(w["bbox"][3] - w["bbox"][1] for w in band)
         distance = (median(w["bbox"][3] for w in band) - median(w["bbox"][3] for w in bands[band_index - 1])) if groups else 0
+        gap_to_prev = (top - _band_box(bands[band_index - 1])[1]) if groups else None
+        next_gap = (_band_box(bands[band_index + 1])[0] - bottom) if band_index + 1 < len(bands) else None
         # Repeated first-column row anchors and populated columns outside a
         # continuation lane are stronger than background/ruling strip edges.
         # A sparse row occupying the anchor lane remains a row.
@@ -663,6 +680,20 @@ def recover_geometry(candidate: dict, words=None, id: str | None = None, *,
                 and _occupied(groups[-1], columns) >= occupied | {1}
                 and distance <= height * 1.6
                 and _continuation_scope(original, groups[-1], band, next(iter(occupied)), columns)):
+            continuation = True
+            supported_continuation = True
+        # The second line of a header, which may itself sit under a spanning heading.
+        if (not continuation and is_alignment and band_index in (1, 2) and len(groups) == band_index
+                and 1 in occupancy[band_index - 1] and 1 not in occupied and occupied
+                and gap_to_prev is not None and gap_to_prev <= height * 0.4
+                and (next_gap is None or next_gap > height * 0.6)):
+            continuation = True
+            supported_continuation = True
+        if (not continuation and is_alignment and groups and anchor_rows >= 2
+                and len(occupied) == 1 and 1 not in occupied
+                and _occupied(groups[-1], columns) >= occupied | {1}
+                and gap_to_prev is not None and gap_to_prev <= height * 0.4
+                and median_anchor_gap is not None and median_anchor_gap > max(gap_to_prev * 1.8, height * 0.45)):
             continuation = True
             supported_continuation = True
         if groups and len(occupied) == 1:
@@ -937,6 +968,81 @@ def group_candidates(candidates: list[dict], *, region_tolerance: float = 2, ove
     return groups
 
 
+_CAPTION_RE = re.compile(r"^\s*table\s+[a-z0-9]+(?:\s*[.\-:]|\s*$)", re.IGNORECASE)
+_HEADNOTE_RE = re.compile(r"^\s*\[.*\]\s*$")
+_BRACKETED_RE = re.compile(r"\[[^\]]*(?:\]|$)")
+_NUMBER_RE = re.compile(r"^[<>~±]?[-+]?\(?\d[\d.,]*\)?%?$")
+# Scattered map labels are mostly names. A sparse data table, where most columns
+# are filled in only some rows, is mostly numbers: 62-71% in the four benchmark
+# reports, against at most 17% for every rejected map or prose block.
+SPARSE_TABLE_NUMBER_SHARE = .4
+
+
+def _number_share(runs, dense):
+    texts = [w["text"] for i in dense for run in runs[i] for w in run["words"]]
+    return sum(bool(_NUMBER_RE.match(text)) for text in texts) / len(texts) if texts else 0.0
+
+
+def _trim_leading_captions(bands, min_rows):
+    """Strip leading table titles and bracketed headnotes above a borderless table.
+
+    Returns the remaining bands and the trimmed lines, so the caption and notes
+    can be kept with the table instead of being lost.
+    """
+    lines = [" ".join(w["text"] for w in sorted(band, key=lambda w: (w["bbox"][0], w["id"]))).strip()
+             for band in bands]
+    start = 0
+    while len(bands) - start > min_rows:
+        line = lines[start]
+        if not (_CAPTION_RE.match(line) or _HEADNOTE_RE.match(line)):
+            # If a bracketed headnote follows within 2 lines (e.g. after a subtitle),
+            # trim through that headnote too.
+            lookahead = min(len(bands) - min_rows, start + 3)
+            headnote_idx = next((i for i in range(start + 1, lookahead) if _HEADNOTE_RE.match(lines[i])), None)
+            if headnote_idx is not None and start > 0:
+                start = headnote_idx + 1
+                continue
+            break
+        end = start + 1
+        while len(bands) - end > min_rows and end - start < 3:
+            prev, curr = bands[end - 1], bands[end]
+            height = median(w["bbox"][3] - w["bbox"][1] for w in prev + curr)
+            gap = _band_box(curr)[0] - _band_box(prev)[1]
+            if gap > height * 1.2:
+                break
+            if _HEADNOTE_RE.match(lines[end]):
+                end += 1
+                break
+            end += 1
+        start = end
+    # A headnote opened above the table runs on until its closing bracket.
+    limit = min(len(bands) - min_rows, start + 12)
+    while start < limit and " ".join(lines[:start]).count("[") > " ".join(lines[:start]).count("]"):
+        start += 1
+    return bands[start:], lines[:start]
+
+
+def _caption_parts(lines):
+    """Split trimmed lines into the caption and its bracketed notes."""
+    text = " ".join(line for line in lines if line)
+    notes = [note.strip() for note in _BRACKETED_RE.findall(text)]
+    return " ".join(_BRACKETED_RE.sub(" ", text).split()), notes
+
+
+def _is_two_column_prose(runs, dense, columns):
+    if len(columns) != 2:
+        return False
+    for left, right in columns:
+        counts = []
+        for i in dense:
+            words_in_col = sum(len(run["words"]) for run in runs[i] if left <= run["bbox"][0] and run["bbox"][2] <= right)
+            if words_in_col:
+                counts.append(words_in_col)
+        if len(counts) < 4 or (sum(counts) / len(counts)) < 4.5:
+            return False
+    return True
+
+
 def propose_regions(words: list[dict], page: int, *, min_rows: int = 3, min_columns: int = 2,
                     alignment_tolerance: float = 2, row_gap_factor: float = 3,
                     word_gap_factor: float = .65, include_lists: bool = False) -> list[dict]:
@@ -967,13 +1073,24 @@ def propose_regions(words: list[dict], page: int, *, min_rows: int = 3, min_colu
     for bands in blocks:
         if len(bands) < min_rows:
             continue
-        runs = [_text_runs(band, word_gap_factor) for band in bands]
-        columns = _aligned_columns(runs, alignment_tolerance, min_rows)
-        if len(columns) < min_columns:
+        bands, trimmed = _trim_leading_captions(bands, min_rows)
+        if len(bands) < min_rows:
             continue
+        runs = [_text_runs(band, word_gap_factor) for band in bands]
+        lanes = _alignment_lanes(runs, alignment_tolerance, min_rows)
+        if len(lanes) < min_columns:
+            continue
+        cuts = [(a["right"] + b["left"]) / 2 for a, b in pairwise(lanes)]
+        edges = [lanes[0]["left"], *cuts, lanes[-1]["right"]]
+        columns = [[a, b] for a, b in pairwise(edges)]
         dense = [i for i, band in enumerate(runs)
                  if sum(any(left <= run["bbox"][0] and run["bbox"][2] <= right for run in band) for left, right in columns) >= min_columns]
         if len(dense) < min_rows:
+            continue
+        if (max(lane["rows"] for lane in lanes) < len(dense) * 0.5
+                and _number_share(runs, dense) < SPARSE_TABLE_NUMBER_SHARE):
+            continue
+        if _is_two_column_prose(runs, dense, columns):
             continue
         if not include_lists:
             prefixes = [run for i in dense for run in runs[i]
@@ -1003,7 +1120,41 @@ def propose_regions(words: list[dict], page: int, *, min_rows: int = 3, min_colu
                                                    columns[-1][1], max(w["bbox"][3] for w in claimed)],
                           "method": "text-alignment", "rowBands": [_band_box(b) for b in retained],
                           "columnIntervals": columns, "wordIds": [w["id"] for w in claimed]})
+        caption, notes = _caption_parts(trimmed)
+        if caption:
+            proposals[-1]["caption"] = caption
+        if notes:
+            proposals[-1]["notes"] = notes
     return proposals
+
+
+def include_ruled_heading(proposal, words, rules):
+    """Prepend the heading line printed between a table's top rule and its first aligned row.
+
+    ``rules`` are horizontal segments [x0, x1, y]. Repeated alignment starts at
+    the data columns, so a heading that spans several columns is missed, which
+    shifts every row. A rule as wide as the table marks where the table begins.
+    """
+    left, first_top, right, _ = proposal["bounds"]
+    first_height = proposal["rowBands"][0][1] - proposal["rowBands"][0][0]
+    for y in sorted({rule[2] for rule in rules if first_top - 3 * first_height <= rule[2] < first_top}, reverse=True):
+        reach = left
+        for x0, x1, _ in sorted(rule for rule in rules if abs(rule[2] - y) <= 1):
+            if x0 <= reach + 2:
+                reach = max(reach, x1)
+        if reach < right - 2:
+            continue
+        heading = [w for w in words if left - 2 <= w["bbox"][0] and w["bbox"][2] <= right + 2
+                   and y - 1 <= w["bbox"][1] and w["bbox"][3] <= first_top]
+        if not heading:
+            continue
+        top, bottom = _band_box(heading)
+        if bottom - top <= first_height * 1.5:
+            proposal["rowBands"].insert(0, [top, bottom])
+            proposal["bounds"][1] = top
+            proposal["wordIds"] = [w["id"] for w in heading] + proposal["wordIds"]
+            proposal["headingRuns"] = _text_runs(sorted(heading, key=lambda w: w["bbox"][0]))
+        return
 
 
 def _check_bands(bands, top, bottom):

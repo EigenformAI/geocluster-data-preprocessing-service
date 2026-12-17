@@ -806,3 +806,104 @@ def test_column_recovery_does_not_convert_unavailable_source_field_without_words
     assert fixed["logicalRows"] == [[None, "1", "10"], [None, "2", "20"]]
     assert fixed["grid"][0][0]["state"] == fixed["grid"][1][0]["state"] == "unreadable"
     assert not compare_candidates(fixed, visual([["", "1", "10"], ["", "2", "20"]], box=fixed["bounds"]))["agreed"]
+
+
+def test_propose_regions_rejects_two_column_running_prose():
+    words = []
+    idx = 0
+    for row in range(6):
+        top = 20 + row * 12
+        for col_x in (40, 260):
+            for i, token in enumerate(("Geological", "samples", "from", "the", "upper", "basin")):
+                idx += 1
+                words.append(word(f"w{idx}", token, col_x + i * 32, top, 28, 9))
+    assert propose_regions(words, 1) == []
+
+
+@pytest.mark.parametrize(("texts", "kept"), [
+    (("Kumola", "Talsay", "Keldybek", "Shilisay", "Adilbeksay"), False),  # scattered map labels
+    (("90", "50", "10", "0.5", "1,500"), True),  # sparse estimates table
+])
+def test_sparse_columns_are_map_labels_only_when_mostly_names(texts, kept):
+    # Ten rows fill two of five columns each, so no column reaches half the rows.
+    words = [word(f"w{r}_{c}", texts[(r + c) % 5], 40 + c * 60, 20 + r * 12, 22, 9)
+             for r in range(10) for c in (r % 5, (r + 2) % 5)]
+    proposals = propose_regions(words, 1)
+    assert [(len(p["rowBands"]), len(p["columnIntervals"])) for p in proposals] == ([(10, 5)] if kept else [])
+
+
+def test_propose_regions_trims_leading_caption_and_headnote_without_merging_columns():
+    words = [
+        word("t1", "Table", 40, 10, 25, 9),
+        word("t2", "2.", 68, 10, 10, 9),
+        word("t3", "Results", 82, 10, 32, 9),
+        word("t4", "of", 118, 10, 10, 9),
+        word("t5", "analyses", 132, 10, 35, 9),
+        word("h1", "[N,", 40, 22, 16, 9),
+        word("h2", "not", 60, 22, 16, 9),
+        word("h3", "detected;", 80, 22, 42, 9),
+        word("h4", "shown]", 126, 22, 34, 9),
+    ]
+    idx = 0
+    for r, row_vals in enumerate([("Sample", "Cu", "Ag", "Au"), ("S1", "10", "1.5", "N"), ("S2", "20", "2.0", "N"), ("S3", "30", "3.5", "N")]):
+        top = 48 + r * 12
+        for c, text in enumerate(row_vals):
+            idx += 1
+            words.append(word(f"d{idx}", text, 40 + c * 40, top, 22, 9))
+    proposals = propose_regions(words, 1)
+    assert len(proposals) == 1
+    assert len(proposals[0]["columnIntervals"]) == 4
+    assert len(proposals[0]["rowBands"]) == 4
+    # The trimmed lines are kept with the table, not lost.
+    assert proposals[0]["caption"] == "Table 2. Results of analyses"
+    assert proposals[0]["notes"] == ["[N, not detected; shown]"]
+
+
+def test_propose_regions_keeps_a_headnote_that_wraps_over_several_lines():
+    words = [word("t1", "Table", 40, 10, 25, 9), word("t2", "5.", 68, 10, 10, 9), word("t3", "Summary", 82, 10, 40, 9)]
+    for line, texts in enumerate([("[Al,", "aluminum;", "Ca,", "calcium;"), ("Fe,", "iron;", "K,", "potassium;"),
+                                  ("Mg,", "magnesium;", "Na,", "sodium;"), ("%,", "percent]")]):
+        words += [word(f"n{line}_{i}", text, 40 + i * 45, 22 + line * 11, 40, 9) for i, text in enumerate(texts)]
+    for r, values in enumerate([("Element", "Units", "Median"), ("Al", "%", "5.73"), ("Ca", "%", "1.20"), ("Fe", "%", "2.10")]):
+        words += [word(f"d{r}_{c}", text, 40 + c * 60, 80 + r * 12, 30, 9) for c, text in enumerate(values)]
+    proposals = propose_regions(words, 1)
+    assert len(proposals) == 1
+    assert len(proposals[0]["rowBands"]) == 4
+    assert proposals[0]["caption"] == "Table 5. Summary"
+    assert proposals[0]["notes"] == ["[Al, aluminum; Ca, calcium; Fe, iron; K, potassium; "
+                                     "Mg, magnesium; Na, sodium; %, percent]"]
+
+
+def test_recover_geometry_merges_borderless_multiline_header_and_wrapped_comment():
+    rows = [
+        ["Name", "Grade", "Comments"],
+        ["", "(%)", ""],
+        ["Alpha", "1.2", "First line of"],
+        ["", "", "wrapped note"],
+        ["Beta", "2.5", "Short note"],
+        ["Gamma", "3.1", "Another note"],
+    ]
+    # Header lines: gap=1pt (tight), gap to body=10pt (wide); wrapped note gap=1pt vs inter-row gap=10pt.
+    tops = [10, 20, 39, 49, 68, 87]
+    cols = [(10, 60), (70, 110), (120, 240)]
+    words = []
+    boxes = []
+    wid = 0
+    for r, (row, top) in enumerate(zip(rows, tops)):
+        row_boxes = []
+        for c, text in enumerate(row):
+            left, right = cols[c]
+            row_boxes.append([left, top, right, top + 9])
+            if text:
+                for i, tok in enumerate(text.split()):
+                    wid += 1
+                    words.append(word(f"w{wid}", tok, left + i * 26, top, 22, 9))
+        boxes.append(row_boxes)
+    raw = candidate_from_rows("aligned", 1, [10, 10, 240, 96], rows, "text-alignment", cell_bounds=boxes, words=words)
+    fixed = recover_geometry(raw)["candidate"]
+    assert fixed["logicalRows"] == [
+        ["Name", "Grade\n(%)", "Comments"],
+        ["Alpha", "1.2", "First line of\nwrapped note"],
+        ["Beta", "2.5", "Short note"],
+        ["Gamma", "3.1", "Another note"],
+    ]
