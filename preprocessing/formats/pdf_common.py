@@ -1,4 +1,11 @@
+from unicodedata import category
+
 from preprocessing.errors import ServiceError
+
+
+def has_content(text):
+    """Formatting controls alone are not a reading. Preserve the original text."""
+    return bool(text) and any(not char.isspace() and category(char) not in {"Cc", "Cf"} for char in text)
 
 
 def bounds(page, bbox) -> dict:

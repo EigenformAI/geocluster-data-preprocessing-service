@@ -17,6 +17,7 @@ from preprocessing.files import (
     open_regular,
     relative_parts,
 )
+from preprocessing.formats.pdf_common import has_content
 
 
 def invalid(message):
@@ -337,6 +338,7 @@ def make_manifest(job, extraction, output):
                 invalid('Table download does not reference the correct product kind.')
             table['downloads'].append({'format': fmt, 'productId': item['id']})
         count = 0
+        needs_value = extraction['provenance'].get('adapter') == 'pdf'
         with open_regular(output, table['typedPath']) as handle:
             for line in handle:
                 row = json.loads(line)
@@ -345,6 +347,10 @@ def make_manifest(job, extraction, output):
                     invalid('Typed table rows are invalid.')
                 if any(cell.get('type') not in {'absent', 'empty', 'text', 'null', 'number', 'boolean', 'date', 'formula', 'error'} for cell in row['cells']):
                     invalid('Typed cell kind is invalid.')
+                if needs_value and any(has_content(cell.get('value')) for cell in row['cells']):
+                    needs_value = False
+        if needs_value:
+            invalid('PDF table has no readable values.')
         if count != table['rows']:
             invalid('Table row count differs from inventory.')
     coverage = extraction['coverage']

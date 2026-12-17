@@ -21,9 +21,11 @@ def pdf_source(tmp_path, pages=1, image=False):
     for _ in range(pages):
         pdf.drawString(20, 370, "Native prose")
         if image:
-            from PIL import Image
+            from PIL import Image, ImageDraw
             from reportlab.lib.utils import ImageReader
-            pdf.drawImage(ImageReader(Image.new("RGB", (100, 40), "white")), 20, 200, 100, 40)
+            image = Image.new("RGB", (100, 40), "white")
+            ImageDraw.Draw(image).text((2, 2), "Code    Value\n001      1.2300", fill="black")
+            pdf.drawImage(ImageReader(image), 20, 200, 100, 40)
         else:
             for x in (20, 120, 220):
                 pdf.line(x, 250, x, 330)
@@ -760,13 +762,14 @@ def test_scout_refinement_reextracts_borderless_regions_from_one_word_inventory(
 
 
 def test_unlocated_page_ocr_survives_failed_refinement_as_pending_fallback(tmp_path):
-    from PIL import Image
+    from PIL import Image, ImageDraw
     from reportlab.lib.utils import ImageReader
     from reportlab.pdfgen import canvas
     path = tmp_path / "unlocated.pdf"
     pdf = canvas.Canvas(str(path), pagesize=(300, 400))
     pdf.drawString(20, 380, "Native footer")
     image = Image.new("RGB", (200, 300), "white")
+    ImageDraw.Draw(image).text((10, 20), "Code    Value\n001      1.2300", fill="black")
     pdf.drawImage(ImageReader(image), 20, 40, 200, 300)
     pdf.showPage()
     pdf.save()
@@ -879,13 +882,14 @@ def test_completed_unusable_pass_does_not_block_explicit_remaining_allowance(tmp
 
 
 def image_heavy_source(tmp_path):
-    from PIL import Image
+    from PIL import Image, ImageDraw
     from reportlab.lib.utils import ImageReader
     from reportlab.pdfgen import canvas
     path = tmp_path / "image-heavy.pdf"
     pdf = canvas.Canvas(str(path), pagesize=(300, 400))
     pdf.drawString(20, 380, "Native footer")
     image = Image.new("RGB", (200, 300), "white")
+    ImageDraw.Draw(image).text((10, 20), "Visible OCR", fill="black")
     pdf.drawImage(ImageReader(image), 20, 40, 200, 300)
     image.close()
     pdf.showPage()
@@ -1097,13 +1101,14 @@ def test_real_native_blank_and_span_coverage_remain_distinct(tmp_path):
 
 
 def test_unlocated_ocr_and_tiny_image_are_scouted_without_figure_size_gate(tmp_path):
-    from PIL import Image
+    from PIL import Image, ImageDraw
     from reportlab.lib.utils import ImageReader
     from reportlab.pdfgen import canvas
     path = tmp_path / "tiny.pdf"
     pdf = canvas.Canvas(str(path), pagesize=(300, 400))
     pdf.drawString(20, 380, "Native footer")
     large = Image.new("RGB", (200, 300), "white")
+    ImageDraw.Draw(large).text((10, 20), "Code    Value\n001      1.2300", fill="black")
     tiny = Image.new("RGB", (8, 8), "red")
     pdf.drawImage(ImageReader(large), 20, 40, 200, 300)
     pdf.drawImage(ImageReader(tiny), 250, 30, 8, 8)
