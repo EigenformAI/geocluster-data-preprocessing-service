@@ -22,6 +22,7 @@ from .pdf_tables import (
     candidate_from_rows,
     compare_candidates,
     group_candidates,
+    include_ruled_heading,
     plan_tiles,
     propose_regions,
     recover_geometry,
@@ -435,6 +436,12 @@ class PDFRecovery:
             self.exclusions.append({"reason": "empty-rulings", "bounds": bounds(page, table.bbox),
                                     "rows": len(rows), "columns": max(map(len, rows))})
             return None
+        if exclude_blank and len(rows) == 1:
+            non_empty = [cell.strip() for cell in rows[0] if isinstance(cell, str) and cell.strip()]
+            if len(non_empty) < 2 and all("\n" not in text for text in non_empty):
+                self.exclusions.append({"reason": "single-cell-box", "bounds": bounds(page, table.bbox),
+                                        "rows": 1, "columns": len(rows[0])})
+                return None
         cells = [[None if cell is None else bounds(page, cell)["bbox"] for cell in row.cells] for row in table.rows]
         candidate = candidate_from_rows(self.next_id(), self.page, bounds(page, table.bbox), rows,
                                         "native-text-layer", cell_bounds=cells, words=words)
@@ -501,7 +508,14 @@ class PDFRecovery:
                     finding(self.result, "TABLE_GEOMETRY_FAILED", "Alternate table geometry extraction failed; native evidence is retained.", sourcePages=[self.page])
         if self.policy["geometry"] != "off":
             proposals = propose_regions(words, self.page)
-            for rectangle in self.ruled_regions(page, words):
+            rules = [[edge["x0"] - page.bbox[0], edge["x1"] - page.bbox[0], edge["top"] - page.bbox[1]]
+                     for edge in page.edges if edge.get("orientation") == "h"]
+            panels = self.ruled_regions(page, words)
+            for proposal in proposals:
+                # Closed panels below have their own heading rule.
+                if not any(_intersection(proposal["bounds"], panel) > 0 for panel in panels):
+                    include_ruled_heading(proposal, words, rules)
+            for rectangle in panels:
                 # Closed subdivisions wholly inside one native row band are
                 # cell/batch framing, not independent panel evidence.
                 row_framing = any(c["bounds"] and _contains(_box(c["bounds"]), rectangle) and
@@ -564,6 +578,31 @@ class PDFRecovery:
                     candidate["containedInCandidateIds"] = [c["id"] for c in containing]
                     candidate["issues"].append({"kind": "contained-region-proposal"})
                 self.add(candidate)
+            if not forced:
+                stripes = self.contained_stripes(self.candidates, self.candidates)
+                for c in stripes:
+                    self.exclusions.append({"reason": "contained-row-stripe", "bounds": c["bounds"],
+                                            "rows": c["rowCount"], "columns": c["columnCount"]})
+                stripe_ids = {c["id"] for c in stripes}
+                self.candidates = [c for c in self.candidates
+                                   if c["id"] not in stripe_ids and c.get("parentId") not in stripe_ids]
+
+    @staticmethod
+    def contained_stripes(candidates, tables):
+        """Find shaded single rows whose words already belong to a multi-row table."""
+        multi_tables = [(_box(c["bounds"]), {wid for cell in c["cells"] for wid in cell["wordIds"]})
+                        for c in tables if c["rowCount"] >= 3 and c["bounds"] is not None]
+        referenced = {cid for c in tables for cid in c.get("containedInCandidateIds", [])}
+        stripes = []
+        for c in candidates:
+            if c["method"] != "native-text-layer" or c["rowCount"] != 1 or c["bounds"] is None or c["id"] in referenced:
+                continue
+            c_box = _box(c["bounds"])
+            wids = {wid for cell in c["cells"] for wid in cell["wordIds"]}
+            if wids and any(o_box[1] - 2 <= c_box[1] and c_box[3] <= o_box[3] + 2
+                            and len(wids & o_wids) / len(wids) >= 0.8 for o_box, o_wids in multi_tables):
+                stripes.append(c)
+        return stripes
 
     def ruled_regions(self, page, words):
         """Propose closed subregions from all four sides, not from a gutter alone."""
@@ -609,6 +648,14 @@ class PDFRecovery:
                 assigned = sorted((w for w in words if _contains(rectangle, w["bbox"])), key=lambda w: (w["bbox"][0], w["id"]))
                 rows[-1].append(" ".join(w["text"] for w in assigned))
                 cells[-1].append(rectangle)
+        for run in proposal.get("headingRuns", []):
+            # Keep a heading whole across the columns it covers.
+            covered = [i for i, (left, right) in enumerate(proposal["columnIntervals"])
+                       if run["bbox"][0] < right and left < run["bbox"][2]]
+            span = [cells[0][covered[0]][0], cells[0][covered[0]][1], cells[0][covered[-1]][2], cells[0][covered[-1]][3]]
+            for i in covered:
+                rows[0][i], cells[0][i] = None, span
+            rows[0][covered[0]] = " ".join(w["text"] for w in run["words"])
         if proposal.get("spanningHeading") and region:
             top, bottom = proposal["rowBands"][0]
             rows[0] = [proposal["spanningHeading"]] + [None] * (len(rows[0]) - 1)
@@ -616,6 +663,8 @@ class PDFRecovery:
         candidate = candidate_from_rows(self.next_id(), self.page, region or proposal["bounds"], rows,
                                         "text-alignment", cell_bounds=cells, words=words)
         candidate.update(weakProposal=True, rowBandKind="ink", columnIntervalKind="alignment")
+        # Title and headnote lines trimmed above the table: not rows, but needed to read it.
+        candidate.update({key: proposal[key] for key in ("caption", "notes") if key in proposal})
         return candidate
 
     def complete_native(self):
@@ -724,6 +773,9 @@ class PDFRecovery:
                     candidate = self.ruled_candidate(page, table, self.base_words, _upside_down(page, table.bbox))
                     if candidate:
                         candidates.append(candidate)
+                # Re-reading the crop finds the same shaded rows native() excluded.
+                stripe_ids = {c["id"] for c in self.contained_stripes(candidates, related)}
+                candidates = [c for c in candidates if c["id"] not in stripe_ids]
                 if not candidates:
                     local_words = [w for w in self.base_words if _contains(box, w["bbox"])]
                     for proposal in propose_regions(local_words, self.page, min_rows=2):
@@ -744,6 +796,16 @@ class PDFRecovery:
                 candidate = candidate_from_rows(self.next_id(), self.page, box, [], "scout")
                 candidate["weakProposal"] = True
                 candidates.append(candidate)
+            # A scout box starts below the title, so a re-proposal cannot find it again:
+            # each replaced proposal hands its caption to the replacement it overlaps most.
+            for parent in related:
+                if not (parent.get("caption") or parent.get("notes")):
+                    continue
+                overlap = {c["id"]: _intersection(_box(c["bounds"]), _box(parent["bounds"]))
+                           for c in candidates if c["bounds"] is not None}
+                heir = max(candidates, key=lambda c: overlap.get(c["id"], 0))
+                if overlap.get(heir["id"], 0) > 0 and not (heir.get("caption") or heir.get("notes")):
+                    heir.update({key: parent[key] for key in ("caption", "notes") if key in parent})
             multiple_physical_regions = any(_intersection(_box(a["bounds"]), _box(b["bounds"])) == 0
                 for index, a in enumerate(candidates) for b in candidates[index + 1:])
             for candidate in candidates:
@@ -1453,6 +1515,11 @@ class PDFRecovery:
                 recovery['baselineCheck'] = item['baselineCheck']
             table.update(selectedCandidateId=selected["id"], recovery=recovery, confirmation=item["confirmation"],
                          evidencePaths={"candidates": self.candidate_path, "structure": structure, "decisions": decisions})
+            # Any candidate of this occurrence may have found the caption; prefer the selected one.
+            for key in ("caption", "notes"):
+                value = next((c[key] for c in [selected, *item["candidates"]] if c.get(key)), None)
+                if value:
+                    table[key] = value
             common = {"tableId": table["id"], "selectedCandidateId": selected["id"], "source": {"page": item["page"]}}
             self.replace_product(structure)
             self.replace_product(decisions)

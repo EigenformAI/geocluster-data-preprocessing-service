@@ -95,6 +95,10 @@ def build_indexes(extraction: Extraction, output_dir: Path, limits: dict, *, cha
         lines = [f"# Table {title}\n", f"Rows: {table['rows']}; columns: {len(table['columns'])}.\n",
                  _link("Full typed data", table["typedPath"], path) + " · " + _link("Full CSV", table["csvPath"], path) + "\n",
                  "Incomplete sample; headers remain source rows. CSV retains raw values and formulas.\n"]
+        if table.get("caption"):
+            lines.append(f"Caption: {_text(table['caption'], 300)}\n")
+        for note in table.get("notes", []):
+            lines.append(f"Note: {_text(note, 300)}\n")
         source = table.get("source", {})
         if "sheet" in source:
             lines.append(f"Sheet: {_text(source['sheet'], 40)} ({_text(source.get('visibility', 'visible'), 16)}).\n")
