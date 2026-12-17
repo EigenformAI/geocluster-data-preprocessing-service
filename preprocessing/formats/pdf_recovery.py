@@ -108,6 +108,32 @@ def _has_values(rows):
     return any(has_content(value) for row in rows for value in row)
 
 
+# pdfplumber treats a half-turn as horizontal. Read along the glyph axes
+# but emit ordinary logical text, not a reproduction of the physical layout.
+_HALF_TURN_TEXT = {"char_dir": "rtl", "line_dir": "btt", "char_dir_render": "ltr", "line_dir_render": "ttb"}
+
+
+def _half_turn(char):
+    matrix = char.get("matrix")
+    if not matrix or not char.get("upright"):
+        return False
+    a, b, c, d = matrix[:4]
+    return a < 0 and d < 0 and abs(b) <= -a * 1e-6 and abs(c) <= -d * 1e-6
+
+
+def _upside_down(page, box):
+    """Require unanimous visible text in the region, using Table.extract's midpoint rule."""
+    left, top, right, bottom = box
+    found = False
+    for char in page.chars:
+        if (left <= (char["x0"] + char["x1"]) / 2 < right and top <= (char["top"] + char["bottom"]) / 2 < bottom
+                and has_content(char["text"])):
+            if not _half_turn(char):
+                return False
+            found = True
+    return found
+
+
 def _blank_grid(page, table, rows):
     """Only discard empty ruling geometry. Images and outlined glyphs need vision."""
     if _has_values(rows):
@@ -260,18 +286,35 @@ class PDFRecovery:
         self.discovery["inspectedPages"] += 1
         return True
 
-    def reuse_figure(self, identity):
+    def restore_figure(self, figure):
+        """A completed description does not need repeating when only OCR failed, and vice versa."""
+        identity = figure["id"]
         previous = next((f for f in self.previous.get("figures", []) if f["id"] == identity), None)
-        if not previous or self.units.get(identity + ":figure-ocr", {}).get("state") != "completed":
-            return None, False
-        complete = (self.units.get(identity + ":figure-description", {}).get("state") == "completed"
-                    or not self.figure_descriptions)
-        return copy.deepcopy(previous), complete
+        if not previous:
+            return False, False
+        ocr = self.units.get(identity + ":figure-ocr", {}).get("state") == "completed"
+        description = self.units.get(identity + ":figure-description", {}).get("state") == "completed"
+        if ocr or description:
+            figure["imagePath"] = previous["imagePath"]
+        if ocr:
+            for key in ("ocrPath", "ocrStatus", "ocrModel", "ocrSource"):
+                if key in previous:
+                    figure[key] = previous[key]
+        else:
+            self.discard_products(f"figures/{identity}.ocr.txt", f"figures/{identity}.ocr.response.txt")
+        if description:
+            figure.update(interpretationPath=previous["interpretationPath"], interpretationStatus="succeeded")
+        else:
+            self.discard_products(f"figures/{identity}.interpretation.txt")
+        return ocr, description
 
     def begin_page(self, page):
         self.page = page
+        self.page_image = None
+        self.forced = self.policy["geometry"] == "force" or page in self.policy["forcePages"]
         self.candidates = []
         self.base_words = []
+        self.ruled_tables = None
         self.images = []
         self.blank_images = set()
         self.exclusions = []
@@ -321,13 +364,26 @@ class PDFRecovery:
     def replace_product(self, path):
         self.result["products"][:] = [p for p in self.result["products"] if p["path"] != path]
 
+    def discard_products(self, *paths):
+        for path in paths:
+            self.replace_product(path)
+            (self.output / path).unlink(missing_ok=True)
+
     def reused_ocr(self, record):
         unit = self.units[f"p{self.page:04d}:page-ocr"]
         if unit["state"] != "completed":
             return False
         path = f"text/page_{self.page:04d}.ocr.txt"
         record.update(ocrStatus="succeeded", ocrPath=path if path in unit["evidencePaths"] else None)
+        self.page_image = next((p for p in self.result["products"] if p["kind"] == "page-image"
+                                and p["path"] in unit["evidencePaths"] and p.get("render")), None)
+        if unit.get("canShareFigureText"):
+            record["canShareFigureText"] = True
         return True
+
+    def agreed_ocr_table(self):
+        tables = self.page_tables + [t for t in self.result["tables"] if t["source"]["page"] == self.page]
+        return len(tables) == 1 and tables[0]["confirmation"] == {"state": "agreed", "basis": "ocr-vision"}
 
     def add(self, candidate):
         self.candidates.append(candidate)
@@ -342,6 +398,25 @@ class PDFRecovery:
         if not any(p["path"] == self.candidate_path for p in self.result["products"]):
             product(self.result, self.candidate_path, "table-candidates", "application/x-ndjson", source={"page": self.page})
 
+    def native_words(self, page):
+        if not any(_half_turn(char) for char in page.chars):
+            return page.extract_words()
+
+        # Discover once, before word IDs are written. Keep the same occurrences
+        # and physical boxes; only reread words wholly inside an inverted grid.
+        self.ruled_tables = [(table, _upside_down(page, table.bbox)) for table in page.find_tables()]
+        inverted = [table.bbox for table, turned in self.ruled_tables if turned]
+        if not inverted:
+            return page.extract_words()
+        from pdfplumber.utils import extract_text
+
+        words = page.extract_words(return_chars=True)
+        for word in words:
+            box = [word["x0"], word["top"], word["x1"], word["bottom"]]
+            if any(_contains(region, box) for region in inverted):
+                word["text"] = extract_text(word["chars"], **_HALF_TURN_TEXT)
+        return words
+
     def words(self, page, number):
         evidence = self.output / f"text/page_{number:04d}.json"
         if self.units[f"p{number:04d}:native"]["state"] == "completed" and evidence.is_file():
@@ -349,8 +424,23 @@ class PDFRecovery:
         else:
             self.check_work()
             self.base_words = word_occurrences(number, [{"text": w["text"], "bbox": [w["x0"] - page.bbox[0],
-                w["top"] - page.bbox[1], w["x1"] - page.bbox[0], w["bottom"] - page.bbox[1]]} for w in page.extract_words()])
+                w["top"] - page.bbox[1], w["x1"] - page.bbox[0], w["bottom"] - page.bbox[1]]} for w in self.native_words(page)])
         return self.base_words
+
+    def ruled_candidate(self, page, table, words, inverted, *, exclude_blank=False):
+        rows = table.extract(**(_HALF_TURN_TEXT if inverted else {}))
+        if not rows:
+            return None
+        if exclude_blank and _blank_grid(page, table, rows):
+            self.exclusions.append({"reason": "empty-rulings", "bounds": bounds(page, table.bbox),
+                                    "rows": len(rows), "columns": max(map(len, rows))})
+            return None
+        cells = [[None if cell is None else bounds(page, cell)["bbox"] for cell in row.cells] for row in table.rows]
+        candidate = candidate_from_rows(self.next_id(), self.page, bounds(page, table.bbox), rows,
+                                        "native-text-layer", cell_bounds=cells, words=words)
+        if inverted:
+            candidate["orientation"] = 180
+        return candidate
 
     def native(self, page, words):
         self.media_box = list(page.page_obj.mediabox)
@@ -360,17 +450,13 @@ class PDFRecovery:
         if any(c["method"] == "native-text-layer" for c in self.candidates):
             return
         self.check_work()
-        forced = self.policy["geometry"] == "force" or self.page in self.policy["forcePages"]
-        for table in page.find_tables():
-            rows = table.extract() or []
-            if rows:
-                if not forced and _blank_grid(page, table, rows):
-                    self.exclusions.append({"reason": "empty-rulings", "bounds": bounds(page, table.bbox),
-                                            "rows": len(rows), "columns": max(map(len, rows))})
-                    continue
-                cells = [[None if cell is None else bounds(page, cell)["bbox"] for cell in row.cells] for row in table.rows]
-                self.add(candidate_from_rows(self.next_id(), self.page, bounds(page, table.bbox), rows,
-                                             "native-text-layer", cell_bounds=cells, words=words))
+        forced = self.forced
+        tables = self.ruled_tables if self.ruled_tables is not None else [(table, False) for table in page.find_tables()]
+        self.ruled_tables = None
+        for table, inverted in tables:
+            candidate = self.ruled_candidate(page, table, words, inverted, exclude_blank=not forced)
+            if candidate:
+                self.add(candidate)
         if self.policy["geometry"] != "off":
             # Alternate horizontal text rules use the native vertical grid and
             # bounded crops. This avoids losing outer columns to text extent.
@@ -586,10 +672,13 @@ class PDFRecovery:
             self.check_work()
             if self.policy["maxModelCalls"] is not None and self.calls >= self.policy["maxModelCalls"]:
                 raise ServiceError("TABLE_CALL_BUDGET", "Table call cap exhausted before scouting.")
-            rendered = self.renderer.render(self.page - 1, self.output / path, media_box=page.page_obj.mediabox)
             source = {"page": self.page, "bounds": bounds(page, page.bbox)}
+            if self.page_image:
+                path, rendered = self.page_image["path"], self.page_image["render"]
+            else:
+                rendered = self.renderer.render(self.page - 1, self.output / path, media_box=page.page_obj.mediabox)
+                self.adopt_product(path, "table-image", source=source, render=rendered)
             unit.update(render=rendered, source=source, evidencePaths=[path])
-            self.adopt_product(path, "table-image", source=source, render=rendered)
             text, model = self.model("table-scout", {"page": self.page}, path, SCOUT_PROMPT, unit)
             unit["model"] = model
             self.replace_product(raw)
@@ -632,13 +721,9 @@ class PDFRecovery:
                 crop_box = [max(page.bbox[0], box[0] + page.bbox[0] - 1), max(page.bbox[1], box[1] + page.bbox[1] - 1),
                             min(page.bbox[2], box[2] + page.bbox[0] + 1), min(page.bbox[3], box[3] + page.bbox[1] + 1)]
                 for table in page.crop(crop_box).find_tables():
-                    rows = table.extract() or []
-                    if not rows:
-                        continue
-                    cells = [[None if cell is None else bounds(page, cell)["bbox"] for cell in row.cells] for row in table.rows]
-                    candidate = candidate_from_rows(self.next_id(), self.page, bounds(page, table.bbox), rows,
-                                                    "native-text-layer", cell_bounds=cells, words=self.base_words)
-                    candidates.append(candidate)
+                    candidate = self.ruled_candidate(page, table, self.base_words, _upside_down(page, table.bbox))
+                    if candidate:
+                        candidates.append(candidate)
                 if not candidates:
                     local_words = [w for w in self.base_words if _contains(box, w["bbox"])]
                     for proposal in propose_regions(local_words, self.page, min_rows=2):
@@ -662,7 +747,7 @@ class PDFRecovery:
             multiple_physical_regions = any(_intersection(_box(a["bounds"]), _box(b["bounds"])) == 0
                 for index, a in enumerate(candidates) for b in candidates[index + 1:])
             for candidate in candidates:
-                candidate.update(orientation=orientation, physicalRegionId=region_id, occurrenceBounds=box,
+                candidate.update(orientation=candidate.get("orientation", orientation), physicalRegionId=region_id, occurrenceBounds=box,
                                  relatedCandidateIds=[c["id"] for c in related + unlocated])
                 if multiple_physical_regions:
                     candidate["issues"].append({"kind": "scout-region-still-merges-tables"})
@@ -736,13 +821,14 @@ class PDFRecovery:
         existing = next((p for p in self.result["products"] if p["path"] == path), None)
         if existing:
             existing.update(kind=kind, mediaType="image/png", **extra)
-        else:
-            product(self.result, path, kind, "image/png", **extra)
+            return existing
+        product(self.result, path, kind, "image/png", **extra)
+        return self.result["products"][-1]
 
     def resolve_page(self, page, ocr_inspected):
         self.media_box = list(page.page_obj.mediabox)
         work_available = self.available()
-        force = self.page in self.policy["forcePages"] or self.policy["geometry"] == "force"
+        force = self.forced
         groups = self.groups()
         reasons = []
         if force:
@@ -1274,8 +1360,12 @@ class PDFRecovery:
         for kind, status, key in (("figure-ocr", "ocrStatus", "ocrPath"), ("figure-description", "interpretationStatus", "interpretationPath")):
             state = figure.get(status, "not_processed")
             paths = [figure[k] for k in ("imagePath", key) if figure.get(k)]
-            self.unit(figure["id"] + ":" + kind, kind, figure["source"]["page"],
-                      dependencies=[f"p{figure['source']['page']:04d}:figure-detection"], paths=paths,
+            dependencies = [f"p{self.page:04d}:figure-detection"]
+            shared = kind == "figure-ocr" and figure.get("ocrSource") == "page-ocr"
+            if shared:
+                dependencies.append(f"p{self.page:04d}:page-ocr")
+            self.unit(figure["id"] + ":" + kind, kind, self.page,
+                      dependencies=dependencies, paths=paths, **({"ocrSource": "page-ocr"} if shared else {}),
                       state="completed" if state == "succeeded" else "not_applicable" if state == "not_applicable" else "pending" if state == "pending" else "failed")
 
     def end_page(self, record):
@@ -1296,6 +1386,8 @@ class PDFRecovery:
             paths = [p["path"] for p in self.result["products"] if p.get("source", {}).get("page") == self.page and
                      p["kind"] in ({"page-image", "page-ocr", "page-ocr-response"} if kind == "page-ocr" else {"figure-detection"})]
             unit.update(evidencePaths=paths)
+            if kind == "page-ocr" and record.get("canShareFigureText"):
+                unit["canShareFigureText"] = True
             status = record.get("ocrStatus") if kind == "page-ocr" else record.get("figureDetectionStatus", "failed")
             unit["state"] = "completed" if status == "succeeded" else "not_applicable" if status is None else "pending" if status == "pending" else "failed"
             if status == "pending":

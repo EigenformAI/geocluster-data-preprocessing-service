@@ -174,7 +174,8 @@ def build_indexes(extraction: Extraction, output_dir: Path, limits: dict, *, cha
         source = figure.get("source", {})
         lines = [f"# Figure / crop {title}\n", f"Physical page: {source.get('page', 'unknown')}.\n",
                  f"Outcome: {_text(figure.get('outcome', 'unknown'), 16)}; OCR: {_text(figure.get('ocrStatus', 'unknown'), 16)}.\n"]
-        for key, label in (("imagePath", "Image"), ("ocrPath", "Visible-text OCR"), ("interpretationPath", "Interpretation (separate from OCR)")):
+        ocr_label = "Visible text shared with page OCR" if figure.get("ocrSource") == "page-ocr" else "Visible-text OCR"
+        for key, label in (("imagePath", "Image"), ("ocrPath", ocr_label), ("interpretationPath", "Interpretation (separate from OCR)")):
             if figure.get(key):
                 lines.append(_link(label, figure[key], path) + "\n")
             else:
