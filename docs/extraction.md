@@ -93,6 +93,9 @@ occurrences. The work plan records outstanding checks.
 
 ## Offline PDF benchmark
 
+For real tables, maps, and scans with reviewed answers, see
+[Benchmark geological reports](geology-benchmark.md).
+
 `uv run --frozen python scripts/benchmark_pdf.py .venv/measurements --repeat 5`
 creates ten PDFs, parses them with the default profile, and writes each run's
 products and manifest under a new directory. `mixed.pdf` contains field data

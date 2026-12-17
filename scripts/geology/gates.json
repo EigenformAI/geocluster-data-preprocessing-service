@@ -1,0 +1,50 @@
+{
+  "limits": {
+    "min": {"textHits":2, "exact":126, "values":126, "located":9},
+    "max": {"extraTables":0, "extra":0, "missing":0, "extraFigures":0, "ocrCalls":0}
+  },
+  "soils": {
+    "min": {"textHits":3, "exact":119, "values":149, "located":4},
+    "max": {"extraTables":0, "extra":0, "missing":33, "extraFigures":0, "ocrCalls":0}
+  },
+  "continued": {
+    "min": {"textHits":3, "exact":69, "values":69, "located":5},
+    "max": {"extraTables":0, "extra":0, "missing":3, "extraFigures":1, "ocrCalls":1}
+  },
+  "deposits": {
+    "min": {"textHits":2, "exact":12, "values":85, "located":2},
+    "max": {"extraTables":0, "extra":22, "missing":16, "extraFigures":0, "ocrCalls":0}
+  },
+  "pyroxene": {
+    "min": {"textHits":2, "exact":5, "values":150, "covered":1},
+    "max": {"extraTables":6, "extra":83, "missing":13, "extraFigures":0, "ocrCalls":1}
+  },
+  "two-columns": {
+    "min": {"textHits":3},
+    "max": {"extraTables":1, "extra":108, "extraFigures":0, "ocrCalls":0}
+  },
+  "tract-map": {
+    "min": {"textHits":7, "covered":1},
+    "max": {"extraTables":2, "extra":75, "extraFigures":0, "ocrCalls":1}
+  },
+  "scan-prose": {
+    "min": {"textHits":7},
+    "max": {"extraTables":0, "extra":0, "extraFigures":1, "ocrCalls":2}
+  },
+  "sample-map": {
+    "min": {"textHits":1, "covered":1},
+    "max": {"extraTables":0, "extra":0, "extraFigures":0, "ocrCalls":2}
+  },
+  "mercury-map": {
+    "min": {"textHits":5, "covered":1},
+    "max": {"extraTables":0, "extra":0, "extraFigures":0, "ocrCalls":2}
+  },
+  "spectrography": {
+    "min": {"textHits":5, "exact":11, "values":90},
+    "max": {"extraTables":0, "extra":12, "missing":5, "extraFigures":1, "ocrCalls":2}
+  },
+  "assays": {
+    "min": {"textHits":5, "exact":436, "values":664, "located":9},
+    "max": {"extraTables":0, "extra":56, "missing":125, "extraFigures":1, "ocrCalls":2}
+  }
+}
