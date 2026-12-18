@@ -149,7 +149,7 @@ async def test_pinned_http_image_admission_owned_cleanup_and_chat_preservation(t
 async def test_pinned_completed_text_and_image_turns_with_service_ledger(tmp_path, monkeypatch, candidate, variant,
                                                                       record_property):
     """Run real turn admission/execution/projection, not a mocked OpenCode transcript."""
-    from PIL import Image
+    from PIL import Image, ImageDraw
 
     from preprocessing.contracts import default_profile
     from preprocessing.dev import PrivateServer
@@ -179,7 +179,7 @@ async def test_pinned_completed_text_and_image_turns_with_service_ledger(tmp_pat
                 messages = json.dumps(body['messages'])
                 if 'Return only a JSON object, without Markdown fences or commentary:' in messages:
                     content = json.dumps({'text': transcription, 'tables': []})
-                elif 'Transcribe visible figure text,' in messages:
+                elif 'Transcribe visible figure text' in messages:
                     content = json.dumps({'text': transcription})
                 else:
                     content = transcription
@@ -359,7 +359,10 @@ async def test_pinned_completed_text_and_image_turns_with_service_ledger(tmp_pat
 
             # This independent job uses the real parser scheduler and publication.
             source = tmp_path / 'scheduled.pdf'
-            Image.new('RGB', (128, 128), 'white').save(source, 'PDF')
+            # A fully white raster is deliberately excluded from OCR.
+            scan = Image.new('RGB', (128, 128), 'white')
+            ImageDraw.Draw(scan).text((32, 32), '42', fill='black')
+            scan.save(source, 'PDF')
             service.scheduler = asyncio.create_task(service._schedule())
             scheduled, _ = await service.submit(str(uuid.uuid4()), {
                 'source': {'kind': 'workspace-file', 'path': source.name}})
