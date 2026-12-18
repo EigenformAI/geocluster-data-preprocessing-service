@@ -799,7 +799,9 @@ def test_scout_refinement_keeps_zebra_table_instead_of_its_shaded_rows(tmp_path)
     assert table["rows"] == len(rows)
 
 
-def test_scout_refinement_keeps_the_caption_of_the_table_it_replaces(tmp_path):
+# The scout box starts below the note, or cuts the title and takes in the note.
+@pytest.mark.parametrize("scout_top", [100, 63])
+def test_scout_refinement_keeps_the_caption_of_the_table_it_replaces(tmp_path, scout_top):
     from PIL import Image
     from reportlab.lib.utils import ImageReader
     from reportlab.pdfgen import canvas
@@ -815,8 +817,7 @@ def test_scout_refinement_keeps_the_caption_of_the_table_it_replaces(tmp_path):
     pdf.drawImage(ImageReader(Image.new("RGB", (50, 50), "red")), 20, 50, 100, 100)
     pdf.showPage()
     pdf.save()
-    # The scout box starts below the title and the note, as a model's box usually does.
-    scout = {"tables": [{"bounds": [60, 100, 880, 360]}]}
+    scout = {"tables": [{"bounds": [60, scout_top, 880, 360]}]}
 
     class Scouted(Context):
         def model(self, operation, refs):
@@ -829,9 +830,14 @@ def test_scout_refinement_keeps_the_caption_of_the_table_it_replaces(tmp_path):
 
     result = extract({"path": str(path)}, tmp_path / "products", Scouted())
     table, = result["tables"]
+    import csv
+    assert next(csv.reader((tmp_path / "products" / table["csvPath"]).open())) == rows[0]
     assert table["rows"] == len(rows)
     assert table["caption"] == "Table 1. Oxide results"
     assert table["notes"] == ["[N, not detected]"]
+    # The occurrence, and with it the confirmation crop, starts below the note.
+    words = json.loads((tmp_path / "products/text/page_0001.json").read_text())["words"]
+    assert table["source"]["bounds"][1] > max(w["bbox"][3] for w in words if w["text"] == "detected]")
 
 
 @pytest.mark.parametrize(("rule", "first_row"), [((20, 260), ["", "Sample number", ""]), ((20, 120), ["Oxide", "Gr1", "Gr2"]), (None, ["Oxide", "Gr1", "Gr2"])])
