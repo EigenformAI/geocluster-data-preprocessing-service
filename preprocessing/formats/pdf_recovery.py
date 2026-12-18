@@ -2,6 +2,7 @@ import copy
 import hashlib
 import json
 import math
+import threading
 from itertools import chain, pairwise
 from pathlib import Path
 from statistics import median
@@ -172,8 +173,44 @@ def _normalized_box(value, page):
             round(value[2] * page.width / 1000, 6), round(value[3] * page.height / 1000, 6)]
 
 
+class _PageState:
+    """State of the page being read. Pages may be read on parallel threads, one
+    step at a time under the document lock, so each thread keeps its own."""
+
+    def __set_name__(self, owner, name):
+        self.name = name
+
+    def __get__(self, instance, owner=None):
+        if instance is None:
+            return self
+        try:
+            return getattr(instance._page_state, self.name)
+        except AttributeError:
+            raise AttributeError(self.name) from None
+
+    def __set__(self, instance, value):
+        setattr(instance._page_state, self.name, value)
+
+
 class PDFRecovery:
+    page = _PageState()
+    page_image = _PageState()
+    forced = _PageState()
+    candidates = _PageState()
+    base_words = _PageState()
+    ruled_tables = _PageState()
+    images = _PageState()
+    blank_images = _PageState()
+    exclusions = _PageState()
+    page_tables = _PageState()
+    candidate_path = _PageState()
+    serial = _PageState()
+    table_serial = _PageState()
+    claimed_table_ids = _PageState()
+    media_box = _PageState()
+
     def __init__(self, snapshot, profile, output, context, result, renderer, limits, *, adapter_version):
+        self._page_state = threading.local()
         self.output, self.context, self.result, self.renderer, self.limits = output, context, result, renderer, limits
         self.figure_descriptions = profile.get("options", {}).get("figureDescriptions", True)
         self.policy = resolve_policy(profile.get("options", {}).get("tableRecovery"),
@@ -1457,20 +1494,29 @@ class PDFRecovery:
             if status == "pending":
                 unit["reason"] = "WORK_BUDGET_EXHAUSTED"
 
-    def finish(self, write_table):
+    def finish(self, write_table, for_pages=None):
+        """Re-read unresolved tables, then write every table in document order.
+
+        `for_pages(pages, work)` runs `work(page)` for each page; the adapter may
+        run pages on parallel threads. A page's tables are re-read in turn.
+        """
         # First reads for all pages have already run. Only now spend optional allowances.
-        loaded_page = None
+        by_page, items = {}, {}
         for deferred in self.pending:
-            item = json.loads((self.output / deferred["workPath"]).read_text())
-            item["unit"] = self.units[item["unit"]["id"]]
-            self.page = item["page"]
-            self.candidate_path = f"tables/evidence/page_{self.page:04d}.candidates.jsonl"
-            if self.page != loaded_page:
-                self.candidates = [json.loads(line) for line in (self.output / self.candidate_path).read_text().splitlines()]
-                self.serial = max((int(c["id"].rsplit("_", 1)[-1]) for c in self.candidates), default=0)
-                loaded_page = self.page
-            unit = item["unit"]
-            if item["confirmation"]["state"] == "unresolved" and not item.get("rejected"):
+            by_page.setdefault(deferred["page"], []).append(deferred)
+
+        def reread(page):
+            self.page = page
+            self.candidate_path = f"tables/evidence/page_{page:04d}.candidates.jsonl"
+            self.candidates = [json.loads(line) for line in (self.output / self.candidate_path).read_text().splitlines()]
+            self.serial = max((int(c["id"].rsplit("_", 1)[-1]) for c in self.candidates), default=0)
+            for deferred in by_page[page]:
+                item = json.loads((self.output / deferred["workPath"]).read_text())
+                item["unit"] = self.units[item["unit"]["id"]]
+                items[deferred["id"]] = item
+                unit = item["unit"]
+                if item["confirmation"]["state"] != "unresolved" or item.get("rejected"):
+                    continue
                 while unit.get("activePass") or unit.get("passesSpent", 0) < self.policy["maxAdditionalPasses"]:
                     if not self.available() or self.policy["maxModelCalls"] is not None and self.calls >= self.policy["maxModelCalls"]:
                         break
@@ -1490,6 +1536,13 @@ class PDFRecovery:
                         break
                     if item.get("rejected") or item["confirmation"]["state"] == "agreed":
                         break
+
+        (for_pages or (lambda pages, work: [work(page) for page in pages]))(list(by_page), reread)
+        for deferred in self.pending:
+            item = items[deferred["id"]]
+            self.page = item["page"]
+            self.candidate_path = f"tables/evidence/page_{self.page:04d}.candidates.jsonl"
+            unit = item["unit"]
             if item.get("rejected"):
                 continue
             selected = item["selected"]

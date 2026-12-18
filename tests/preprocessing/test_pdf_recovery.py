@@ -1427,3 +1427,47 @@ def test_closed_panel_keeps_heading_above_repeated_alignment_at_one_spanning_anc
     assert structure["cells"][0]["columnSpan"] == 2
     assert structure["grid"][0][1] == {"state": "covered", "anchor": [1, 1]}
     assert structure["cells"][0]["wordIds"] == [INTENSITY_WORDS[0]["id"]]
+
+
+def read_with_slow_model(tmp_path, source, concurrency):
+    """Extract with a model that takes .3 s; report what was written and the peak in flight."""
+    import csv
+    import threading
+    import time
+    state = {"inFlight": 0, "peak": 0}
+    lock = threading.Lock()
+
+    class Slow(Context):
+        def model(self, operation, refs):
+            with lock:
+                state["inFlight"] += 1
+                state["peak"] = max(state["peak"], state["inFlight"])
+            time.sleep(.3)
+            with lock:
+                state["inFlight"] -= 1
+            return super().model(operation, refs)
+
+    output = tmp_path / f"products-{concurrency}"
+    profile = default_profile()
+    profile["options"]["figureDescriptions"] = False
+    profile["limits"]["modelConcurrency"] = concurrency
+    result = PDFAdapter().extract(source, profile, output, Slow())
+    validate_table_evidence(output, result)
+    plan = json.loads((output / "work-plan.json").read_text())
+    return {
+        "tables": [(t["id"], t["confirmation"]["state"], list(csv.reader((output / t["csvPath"]).open())))
+                   for t in result["tables"]],
+        "figures": [f["id"] for f in result["figures"]],
+        "pages": (output / "text/pages.jsonl").read_text(),
+        "units": sorted((u["id"], u["state"]) for u in plan["units"]),
+    }, state["peak"]
+
+
+def test_parallel_pages_overlap_model_reads_and_write_what_serial_reading_writes(tmp_path):
+    source = pdf_source(tmp_path, pages=4)
+    serial, serial_peak = read_with_slow_model(tmp_path, source, 1)
+    parallel, parallel_peak = read_with_slow_model(tmp_path, source, 4)
+    # Page steps take turns under the document lock; only model waits overlap.
+    assert serial_peak == 1 and parallel_peak > 1
+    assert len(serial["tables"]) == 4
+    assert parallel == serial

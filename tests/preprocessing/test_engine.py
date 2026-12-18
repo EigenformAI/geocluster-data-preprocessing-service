@@ -757,3 +757,57 @@ async def test_active_unknown_outcome_blocks_readiness_while_persistence_is_pend
     release.set()
     assert (await task)['text'] == 'transcribed 42'
     await engine.close()
+
+
+async def test_operations_up_to_model_concurrency_are_in_flight_at_once(make):
+    engine, peer = make()
+    admitted, both, release = [], asyncio.Event(), asyncio.Event()
+
+    async def persist(oid, jid, patch):
+        # Each prompt holds at admission until the third start has been refused.
+        if patch.get('state') == 'admitted':
+            admitted.append(oid)
+            if len(admitted) == 2:
+                both.set()
+            await release.wait()
+        await peer.persist(oid, jid, patch)
+
+    engine.bind(persist)
+    profile = default_profile()
+    profile['limits']['modelConcurrency'] = 2
+    try:
+        first = asyncio.create_task(start(engine, profile, job='a'))
+        second = asyncio.create_task(start(engine, profile, job='b'))
+        await asyncio.wait_for(both.wait(), .15)
+        with pytest.raises(ServiceError) as error:
+            await start(engine, profile, job='c')
+        assert error.value.code == 'PROVIDER_UNAVAILABLE'
+        release.set()
+        assert [(await task)['text'] for task in (first, second)] == ['transcribed 42'] * 2
+        assert not engine._known and not engine._active and not peer.sessions
+    finally:
+        await engine.close()
+
+
+async def test_serial_profile_still_admits_one_operation(make):
+    engine, peer = make()
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def persist(oid, jid, patch):
+        if patch.get('state') == 'admitted':
+            entered.set()
+            await release.wait()
+        await peer.persist(oid, jid, patch)
+
+    engine.bind(persist)
+    profile = default_profile()
+    profile['limits']['modelConcurrency'] = 1
+    try:
+        first = asyncio.create_task(start(engine, profile, job='a'))
+        await asyncio.wait_for(entered.wait(), .15)
+        with pytest.raises(ServiceError):
+            await start(engine, profile, job='b')
+        release.set()
+        assert (await first)['text'] == 'transcribed 42'
+    finally:
+        await engine.close()

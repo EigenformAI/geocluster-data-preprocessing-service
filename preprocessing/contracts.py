@@ -63,6 +63,9 @@ DEFAULT_LIMITS = {
     "textBytes": 32 * 1024, "indexBytes": 32 * 1024,
     "jobSeconds": 3600, "modelSeconds": 180, "workerMemoryBytes": 2 * 1024**3,
     "orphanGraceSeconds": 86400,
+    # Model operations one job may have in flight. PDF pages are read in parallel up
+    # to this; 1 restores the strictly serial order.
+    "modelConcurrency": 4,
 }
 
 
