@@ -907,3 +907,41 @@ def test_recover_geometry_merges_borderless_multiline_header_and_wrapped_comment
         ["Beta", "2.5", "Short note"],
         ["Gamma", "3.1", "Another note"],
     ]
+
+
+def test_row_transcript_validates_to_the_same_candidate_as_the_cell_form():
+    rows = {"tablePresent": True, "rows": [["Group", "", "Au"], ["A", "1.5", None], ["B", "", "<10"]],
+            "spans": [[1, 1, 1, 2]], "unreadable": [[2, 3, "smudged"]], "columnEdges": [0, 400, 700, 1000]}
+    cells = {"tablePresent": True, "rowCount": 3, "columnCount": 3, "columnEdges": [0, 400, 700, 1000], "cells": [
+        {"row": 1, "column": 1, "text": "Group", "rowSpan": 1, "columnSpan": 2},
+        {"row": 1, "column": 3, "text": "Au", "rowSpan": 1, "columnSpan": 1},
+        {"row": 2, "column": 1, "text": "A", "rowSpan": 1, "columnSpan": 1},
+        {"row": 2, "column": 2, "text": "1.5", "rowSpan": 1, "columnSpan": 1},
+        {"row": 2, "column": 3, "text": None, "rowSpan": 1, "columnSpan": 1, "unreadableReason": "smudged"},
+        {"row": 3, "column": 1, "text": "B", "rowSpan": 1, "columnSpan": 1},
+        {"row": 3, "column": 2, "text": "", "rowSpan": 1, "columnSpan": 1},
+        {"row": 3, "column": 3, "text": "<10", "rowSpan": 1, "columnSpan": 1}]}
+    compact = validate_visual(json.dumps(rows), "v", 1, [0, 0, 100, 30])
+    verbose = validate_visual(json.dumps(cells), "v", 1, [0, 0, 100, 30])
+    assert compact["valid"] and verbose["valid"]
+    for key in ("rowCount", "columnCount", "cells", "grid", "columnIntervals"):
+        assert compact["candidate"][key] == verbose["candidate"][key]
+    # The stored raw response stays exactly what the model wrote.
+    assert compact["raw"] == json.dumps(rows)
+
+
+@pytest.mark.parametrize("response", [
+    {"tablePresent": True, "rows": [["a", "b"], ["c"]]},                        # ragged rows
+    {"tablePresent": True, "rows": [["a", "b"]], "spans": [[1, 1, 1, 2]]},       # text under a span
+    {"tablePresent": True, "rows": [["a", ""]], "spans": [[1, 2, 1, 2]]},        # span past the grid
+    {"tablePresent": True, "rows": [["a", 1]]},                                  # non-string value
+    {"tablePresent": True, "rows": [["a"]], "unreadable": [[1, 1, ""]]},         # empty reason
+])
+def test_invalid_row_transcripts_are_rejected(response):
+    result = validate_visual(json.dumps(response), "v", 1, [0, 0, 100, 30])
+    assert not result["valid"] and result["errors"]
+
+
+def test_non_table_row_transcript_is_a_valid_absence():
+    result = validate_visual('{"tablePresent":false,"rows":[]}', "v", 1, [0, 0, 100, 30])
+    assert result["valid"] and result["candidate"]["rowCount"] == 0
