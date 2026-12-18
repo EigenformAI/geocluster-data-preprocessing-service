@@ -63,6 +63,11 @@ def _contains(a, b):
     return a[0] <= b[0] and a[1] <= b[1] and b[2] <= a[2] and b[3] <= a[3]
 
 
+def _heading_text(candidate):
+    """A candidate's caption and notes as one whitespace-normalized string."""
+    return " ".join(" ".join([candidate.get("caption", ""), *candidate.get("notes", [])]).split())
+
+
 def _intersection(a, b):
     return max(0, min(a[2], b[2]) - max(a[0], b[0])) * max(0, min(a[3], b[3]) - max(a[1], b[1]))
 
@@ -778,7 +783,13 @@ class PDFRecovery:
                 candidates = [c for c in candidates if c["id"] not in stripe_ids]
                 if not candidates:
                     local_words = [w for w in self.base_words if _contains(box, w["bbox"])]
-                    for proposal in propose_regions(local_words, self.page, min_rows=2):
+                    proposals = propose_regions(local_words, self.page, min_rows=2)
+                    first = min(proposals, key=lambda p: p["bounds"][1], default=None)
+                    if first and (first.get("caption") or first.get("notes")):
+                        # The box took in heading lines the proposal trimmed: start the occurrence
+                        # at the first row, so geometry and the confirmation crop leave them out.
+                        box = [box[0], max(box[1], first["bounds"][1] - 1), box[2], box[3]]
+                    for proposal in proposals:
                         candidates.append(self.alignment_candidate(proposal, self.base_words, region=box))
             if not candidates and len(regions) == 1 and len(unlocated) == 1:
                 candidate = copy.deepcopy(unlocated[0])
@@ -796,15 +807,16 @@ class PDFRecovery:
                 candidate = candidate_from_rows(self.next_id(), self.page, box, [], "scout")
                 candidate["weakProposal"] = True
                 candidates.append(candidate)
-            # A scout box starts below the title, so a re-proposal cannot find it again:
-            # each replaced proposal hands its caption to the replacement it overlaps most.
+            # A scout box starts below the title, or cuts through it, so a re-proposal
+            # finds none or part of it: each replaced proposal hands its caption to the
+            # replacement it overlaps most, unless that one found a heading of its own.
             for parent in related:
                 if not (parent.get("caption") or parent.get("notes")):
                     continue
                 overlap = {c["id"]: _intersection(_box(c["bounds"]), _box(parent["bounds"]))
                            for c in candidates if c["bounds"] is not None}
                 heir = max(candidates, key=lambda c: overlap.get(c["id"], 0))
-                if overlap.get(heir["id"], 0) > 0 and not (heir.get("caption") or heir.get("notes")):
+                if overlap.get(heir["id"], 0) > 0 and _heading_text(heir) in _heading_text(parent):
                     heir.update({key: parent[key] for key in ("caption", "notes") if key in parent})
             multiple_physical_regions = any(_intersection(_box(a["bounds"]), _box(b["bounds"])) == 0
                 for index, a in enumerate(candidates) for b in candidates[index + 1:])

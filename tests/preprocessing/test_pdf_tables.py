@@ -874,6 +874,38 @@ def test_propose_regions_keeps_a_headnote_that_wraps_over_several_lines():
                                      "Mg, magnesium; Na, sodium; %, percent]"]
 
 
+@pytest.mark.parametrize(("second_line", "kept_rows"), [
+    (("[N,", "not", "detected;", "<,", "below", "limit]"), 4),
+    # A bracketed units row under the header is part of the table.
+    (("[m]", "[%]", "[ppm]"), 5),
+])
+def test_propose_regions_trims_a_subtitle_and_headnote_set_apart_from_the_title(second_line, kept_rows):
+    # The title sits far above, so the block opens with the subtitle.
+    words = [word("t1", "Table", 40, 10, 25, 9), word("t2", "6.", 68, 10, 10, 9), word("t3", "Results", 82, 10, 40, 9)]
+    words += [word(f"s{i}", text, 40 + i * 50, 60, 45, 9) for i, text in enumerate(("Tailings", "fine", "fraction"))]
+    words += [word(f"n{i}", text, 40 + i * 60, 72, 50, 9) for i, text in enumerate(second_line)]
+    for r, values in enumerate([("Sample", "Fe", "Cu"), ("S1", "1.5", "20"), ("S2", "0.7", "30"), ("S3", "1.1", "25")]):
+        words += [word(f"d{r}_{c}", text, 40 + c * 60, 90 + r * 12, 30, 9) for c, text in enumerate(values)]
+    proposal, = propose_regions(words, 1)
+    assert len(proposal["rowBands"]) == kept_rows
+    assert proposal["rowBands"][0][0] == (90 if kept_rows == 4 else 72)
+    if kept_rows == 4:
+        assert proposal["caption"] == "Tailings fine fraction"
+        assert proposal["notes"] == ["[N, not detected; <, below limit]"]
+
+
+def test_propose_regions_leaves_the_running_page_header_out_of_the_caption():
+    words = [word(f"h{i}", text, 40 + i * 50, 10, 45, 9) for i, text in enumerate(("Mineral", "Report", "17"))]
+    words += [word(f"t{i}", text, 40 + i * 50, 22, 45, 9) for i, text in enumerate(("Table", "2.", "Grades"))]
+    words += [word(f"n{i}", text, 40 + i * 60, 34, 50, 9) for i, text in enumerate(("[Mt,", "million", "tonnes;", "%,", "percent]"))]
+    for r, values in enumerate([("Deposit", "Mt", "Cu"), ("A", "1.5", "2.0"), ("B", "0.7", "1.1"), ("C", "3.1", "0.9")]):
+        words += [word(f"d{r}_{c}", text, 40 + c * 60, 52 + r * 12, 30, 9) for c, text in enumerate(values)]
+    proposal, = propose_regions(words, 1)
+    assert proposal["rowBands"][0][0] == 52
+    assert proposal["caption"] == "Table 2. Grades"
+    assert proposal["notes"] == ["[Mt, million tonnes; %, percent]"]
+
+
 def test_recover_geometry_merges_borderless_multiline_header_and_wrapped_comment():
     rows = [
         ["Name", "Grade", "Comments"],

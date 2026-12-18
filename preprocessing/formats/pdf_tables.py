@@ -996,15 +996,18 @@ def _trim_leading_captions(bands, min_rows):
         line = lines[start]
         if not (_CAPTION_RE.match(line) or _HEADNOTE_RE.match(line)):
             # If a bracketed headnote follows within 2 lines (e.g. after a subtitle),
-            # trim through that headnote too.
+            # trim through that headnote too. With the title set apart above, the subtitle
+            # opens the block: then only a single worded note counts, never a units row.
             lookahead = min(len(bands) - min_rows, start + 3)
-            headnote_idx = next((i for i in range(start + 1, lookahead) if _HEADNOTE_RE.match(lines[i])), None)
-            if headnote_idx is not None and start > 0:
+            headnote_idx = next((i for i in range(start + 1, lookahead) if _HEADNOTE_RE.match(lines[i])
+                                 and (start > 0 or (lines[i].count("[") == 1 and len(lines[i].split()) >= 4))), None)
+            if headnote_idx is not None:
                 start = headnote_idx + 1
                 continue
             break
         end = start + 1
-        while len(bands) - end > min_rows and end - start < 3:
+        # A title may wrap onto the next lines; a closed headnote ends the heading.
+        while not _HEADNOTE_RE.match(line) and len(bands) - end > min_rows and end - start < 3:
             prev, curr = bands[end - 1], bands[end]
             height = median(w["bbox"][3] - w["bbox"][1] for w in prev + curr)
             gap = _band_box(curr)[0] - _band_box(prev)[1]
@@ -1024,7 +1027,9 @@ def _trim_leading_captions(bands, min_rows):
 
 def _caption_parts(lines):
     """Split trimmed lines into the caption and its bracketed notes."""
-    text = " ".join(line for line in lines if line)
+    # A running page header above the title is not part of the caption.
+    first = next((i for i, line in enumerate(lines) if _CAPTION_RE.match(line)), 0)
+    text = " ".join(line for line in lines[first:] if line)
     notes = [note.strip() for note in _BRACKETED_RE.findall(text)]
     return " ".join(_BRACKETED_RE.sub(" ", text).split()), notes
 
