@@ -8,6 +8,7 @@ import pytest
 from fakes import FakeEngine
 from test_service import terminal
 
+from preprocessing.contracts import default_profile
 from preprocessing.errors import ServiceError
 from preprocessing.service import Service
 
@@ -45,7 +46,10 @@ async def test_eighty_scanned_pages_are_live_before_sealing_and_retained(tmp_pat
                     if operation['kind'] == 'page-ocr' else
                     json.dumps({'text': 'Scanned text'}) if operation['kind'] == 'figure-ocr' else 'Scanned text'}
 
-    service = Service(tmp_path / 'state', tmp_path, engine=Engine())
+    # Each page-OCR request sees the pages before it completed only when pages are read in turn.
+    profile = default_profile()
+    profile['limits']['modelConcurrency'] = 1
+    service = Service(tmp_path / 'state', tmp_path, profile, engine=Engine())
     await service.start()
     original = service._finalize
 
