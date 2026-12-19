@@ -323,6 +323,12 @@ class PrivateServer:
             self.lock_fd = None
 
 
+def _serial(profile):
+    if not isinstance(profile, dict):
+        return profile
+    return {**profile, 'limits': {**profile.get('limits', {}), 'modelConcurrency': 1}}
+
+
 class DevelopmentEngine:
     def __init__(self, root, *, executable, config, credential_env, input_roots,
                  idle_seconds=60, keep_alive=False):
@@ -446,6 +452,12 @@ class DevelopmentEngine:
         return await self._call('recover', persisted_operations)
 
     async def start(self, *args, **kwargs):
+        # _call serializes every engine call, so run the engine at concurrency 1: its
+        # settlement budget and finish allowance then match this wrapper's.
+        if len(args) > 3:
+            args = (*args[:3], _serial(args[3]), *args[4:])
+        elif 'profile' in kwargs:
+            kwargs['profile'] = _serial(kwargs['profile'])
         return await self._call('start', *args, **kwargs)
 
     async def cancel(self, job_id):

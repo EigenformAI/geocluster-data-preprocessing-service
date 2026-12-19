@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import contextlib
 import copy
 import errno
 import fcntl
@@ -947,24 +948,55 @@ class Service:
         process.stdin.write((encode(request) + '\n').encode())
         await process.stdin.drain()
         completed = False
-        while line := await process.stdout.readline():
-            message = json.loads(line)
-            if message['type'] == 'model':
+        # The worker may have up to modelConcurrency requests waiting; each reply
+        # carries its request's ID. A request that raises stops the worker, and the
+        # others in flight settle before the failure is reported.
+        answers, failures, replying = set(), [], asyncio.Lock()
+
+        async def answer(message):
+            try:
                 reply = await self._model(job_id, staging, message)
+            except BaseException as error:  # noqa: BLE001 - re-raised below, after the others settle
+                failures.append(error)
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(process.pid, signal.SIGKILL)
+                return
+            if 'requestId' in message:
+                reply = {**reply, 'requestId': message['requestId']}
+            async with replying:
                 if process.returncode is None:
-                    process.stdin.write((encode(reply) + '\n').encode())
-                    await process.stdin.drain()
-            elif message['type'] == 'error':
-                error = message['error']
-                raise ServiceError(error['code'], error['message'])
-            elif message['type'] == 'complete':
-                completed = True
-            elif message['type'] == 'progress':
-                await self._record_progress(job_id, message.get('stage'))
-            elif message['type'] == 'event' and isinstance(message.get('name'), str) and message['name'].startswith('table.'):
-                data = {key: value for key, value in message.get('data', {}).items()
-                        if key in RECOVERY_EVENT_FIELDS and type(value) in {str, int, float, bool, type(None)}}
-                self.event(message['name'], jobId=job_id, **data)
+                    with contextlib.suppress(ConnectionError):
+                        process.stdin.write((encode(reply) + '\n').encode())
+                        await process.stdin.drain()
+
+        try:
+            while line := await process.stdout.readline():
+                message = json.loads(line)
+                if message['type'] == 'model':
+                    task = asyncio.create_task(answer(message))
+                    answers.add(task)
+                    task.add_done_callback(answers.discard)
+                elif message['type'] == 'error':
+                    error = message['error']
+                    raise ServiceError(error['code'], error['message'])
+                elif message['type'] == 'complete':
+                    completed = True
+                elif message['type'] == 'progress':
+                    await self._record_progress(job_id, message.get('stage'))
+                elif message['type'] == 'event' and isinstance(message.get('name'), str) and message['name'].startswith('table.'):
+                    data = {key: value for key, value in message.get('data', {}).items()
+                            if key in RECOVERY_EVENT_FIELDS and type(value) in {str, int, float, bool, type(None)}}
+                    self.event(message['name'], jobId=job_id, **data)
+            if answers:
+                await asyncio.gather(*answers)
+        finally:
+            # Cancellation or a worker error: in-flight model operations stop with it.
+            for task in list(answers):
+                task.cancel()
+            if answers:
+                await asyncio.gather(*answers, return_exceptions=True)
+        if failures:
+            raise failures[0]
         await process.wait()
         self.process = None
         job = self.get(job_id)
