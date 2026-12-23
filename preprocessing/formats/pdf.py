@@ -1,8 +1,11 @@
 """Detection is evidence, not complete recall."""
 
+import io
 import json
 import math
 import re
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from importlib.metadata import version
 from pathlib import Path
 from typing import Protocol
@@ -341,6 +344,27 @@ class Renderer:
             page.close()
 
 
+class _Gated:
+    """The extraction context seen by pages read on parallel threads.
+
+    Every page step runs under the document lock, so parser, renderer and result
+    state stay single-threaded. Only waiting for a model answer releases it.
+    """
+
+    def __init__(self, context, gate):
+        self._context, self._gate = context, gate
+
+    def model(self, operation, input_refs):
+        self._gate.release()
+        try:
+            return self._context.model(operation, input_refs)
+        finally:
+            self._gate.acquire()
+
+    def __getattr__(self, name):
+        return getattr(self._context, name)
+
+
 class PDFAdapter:
     extensions = (".pdf",)
     version = "7"
@@ -363,6 +387,35 @@ class PDFAdapter:
         if isinstance(detector, NativeFigureDetector):
             result["provenance"]["figureDetectorOptions"] = dict(detector.options)
         renderer = Renderer(snapshot["path"], limits["pixels"])
+        # As in the worker and engine: a profile without the limit stays serial.
+        concurrency = profile.get("limits", {}).get("modelConcurrency", 1)
+        if type(concurrency) is not int or not 1 <= concurrency <= 8:
+            raise ServiceError("INVALID_PROFILE", "modelConcurrency must be an integer from 1 to 8.")
+        gate = threading.Lock()
+        if concurrency > 1:
+            context = _Gated(context, gate)
+
+        def for_pages(pages, work):
+            """Run work(page) for each page, up to `concurrency` pages at a time."""
+            if concurrency == 1:
+                for page in pages:
+                    work(page)
+                return
+            failures = []
+
+            def run(page):
+                with gate:
+                    if failures:
+                        return  # like the serial loop, no page starts after a failure
+                    try:
+                        work(page)
+                    except BaseException as error:  # noqa: BLE001 - re-raised once every page thread stops
+                        failures.append(error)
+            with ThreadPoolExecutor(concurrency, thread_name_prefix="pdf-page") as pool:
+                list(pool.map(run, pages))
+            if failures:
+                raise failures[0]
+
         recovery = PDFRecovery(snapshot, profile, output_dir, context, result, renderer, limits,
                                adapter_version=self.version)
         output_dir.mkdir(parents=True, exist_ok=True)
@@ -423,22 +476,34 @@ class PDFAdapter:
             return writer.table
 
         try:
-            with pdfplumber.open(snapshot["path"]) as document, (output_dir / "text/pages.jsonl").open("w", encoding="utf-8") as inventory:
+            with pdfplumber.open(snapshot["path"]) as document, (output_dir / "text/pages.jsonl").open("w", encoding="utf-8") as inventory_file:
                 total = len(document.pages)
                 report('extract', 0, total)
                 recovery.enumerate_pages(total, figure_detection_limitations=detector.limitations)
                 if total > limits["pages"]:
                     raise ServiceError("RESOURCE_LIMIT", "PDF exceeds the configured physical-page limit.")
-                for page_number, page in enumerate(document.pages, 1):
+                pages = document.pages
+                page_lines = {}
+
+                def read_page(page_number):
+                    page = pages[page_number - 1]
+                    inventory = io.StringIO()
+                    try:
+                        read_page_steps(page_number, page, inventory)
+                    finally:
+                        page_lines[page_number] = inventory.getvalue()
+
+                def read_page_steps(page_number, page, inventory):
+                    nonlocal inspected
                     if recovery.reuse_page(page_number, inventory):
                         inspected += 1
                         report('extract', inspected, total)
                         page.close()
-                        continue
+                        return
                     if not recovery.available():
                         inventory.write(json.dumps({"id": f"page_{page_number:04d}", "source": {"page": page_number}, "outcome": "not_processed"}) + "\n")
                         page.close()
-                        continue
+                        return
                     recovery.begin_page(page_number)
                     source = {"page": page_number, "bounds": bounds(page, page.bbox)}
                     page_record = {"id": f"page_{page_number:04d}", "source": source, "outcome": "succeeded"}
@@ -631,6 +696,11 @@ class PDFAdapter:
                     inspected += 1
                     report('extract', inspected, total)
                     page.close()
+                for_pages(range(1, total + 1), read_page)
+                # Parallel pages finish in any order; the inventory and figures keep page order.
+                for page_number in sorted(page_lines):
+                    inventory_file.write(page_lines[page_number])
+                result["figures"].sort(key=lambda figure: figure["id"])
         except (PDFPasswordIncorrect, PDFSyntaxError) as exc:
             raise ServiceError("INVALID_INPUT", "PDF is encrypted or malformed; provide an unencrypted readable PDF.") from exc
         finally:
@@ -638,7 +708,7 @@ class PDFAdapter:
         product(result, "text/pages.jsonl", "page-inventory", "application/x-ndjson")
         report('resolve-tables', 0, 1)
         try:
-            recovery.finish(pdf_table)
+            recovery.finish(pdf_table, for_pages)
             report('resolve-tables', 1, 1)
         finally:
             renderer.close()

@@ -19,8 +19,20 @@ from preprocessing.table_recovery import RECOVERY_EVENT_FIELDS, validate_page_ra
 
 
 class Context:
-    def __init__(self, output, limit, response_bytes=256 * 1024, *, work_deadline=None, resume=None):
+    def __init__(self, output, limit, response_bytes=256 * 1024, *, work_deadline=None, resume=None,
+                 concurrency=1):
         self.output, self.limit = output, limit
+        # Up to `concurrency` model requests wait at once. Lines to the coordinator
+        # are written whole under one lock; one reader thread hands each reply to
+        # the request with its ID.
+        self.concurrency = concurrency
+        self._slots = threading.BoundedSemaphore(concurrency)
+        self._writing = threading.Lock()
+        self._waiting = {}
+        self._waiting_lock = threading.Lock()
+        self._reader = None
+        self._closed = None
+        self._serial = 0
         self.resume = resume
         # Coordinator and subprocess share the host monotonic clock. This value
         # is transient IPC only, never a reusable persisted timestamp.
@@ -36,12 +48,18 @@ class Context:
             return
         compact = {key: value for key, value in data.items() if key in RECOVERY_EVENT_FIELDS
                    and type(value) in {str, int, float, bool, type(None)}}
-        print(json.dumps({'type': 'event', 'name': name, 'data': compact}, allow_nan=False), flush=True)
+        self.send({'type': 'event', 'name': name, 'data': compact})
 
     def progress(self, stage_id, completed_units, total_units):
-        print(json.dumps({'type': 'progress', 'stage': {
+        self.send({'type': 'progress', 'stage': {
             'id': stage_id, 'completedUnits': completed_units, 'totalUnits': total_units,
-        }}, allow_nan=False), flush=True)
+        }})
+
+    def send(self, message):
+        line = json.dumps(message, allow_nan=False) + '\n'
+        with self._writing:
+            sys.stdout.write(line)
+            sys.stdout.flush()
 
     def check_output(self):
         total = 0
@@ -56,17 +74,55 @@ class Context:
 
     def model(self, operation, input_refs):
         self.check_output()
-        print(json.dumps({'type': 'model', 'operation': operation, 'inputRefs': input_refs}), flush=True)
-        raw = sys.stdin.buffer.readline(self.ipc_bytes + 1)
-        if not raw:
-            raise ServiceError('RUNTIME_INTERRUPTED', 'Coordinator disconnected.')
-        if len(raw) > self.ipc_bytes or not raw.endswith(b'\n'):
-            raise ServiceError('RESOURCE_LIMIT', 'Model reply exceeds the configured IPC limit.')
-        reply = json.loads(raw)
+        with self._slots:
+            with self._waiting_lock:
+                if self._closed is not None:
+                    raise self._closed
+                self._serial += 1
+                request_id = str(self._serial)
+                waiter = self._waiting[request_id] = {'done': threading.Event()}
+                if self._reader is None:
+                    self._reader = threading.Thread(target=self._read_replies, daemon=True)
+                    self._reader.start()
+            self.send({'type': 'model', 'requestId': request_id, 'operation': operation, 'inputRefs': input_refs})
+            waiter['done'].wait()
+        if 'failure' in waiter:
+            raise waiter['failure']
+        reply = waiter['reply']
         if 'error' in reply:
             error = reply['error']
             raise ServiceError(error['code'], error['message'])
         return reply['result']
+
+    def _read_replies(self):
+        while True:
+            raw = sys.stdin.buffer.readline(self.ipc_bytes + 1)
+            failure = None
+            if not raw:
+                failure = ServiceError('RUNTIME_INTERRUPTED', 'Coordinator disconnected.')
+            elif len(raw) > self.ipc_bytes or not raw.endswith(b'\n'):
+                failure = ServiceError('RESOURCE_LIMIT', 'Model reply exceeds the configured IPC limit.')
+            else:
+                reply = json.loads(raw)
+                with self._waiting_lock:
+                    # A reply without an ID belongs to the only request waiting, as in serial IPC.
+                    identity = (str(reply['requestId']) if 'requestId' in reply
+                                else next(iter(self._waiting)) if len(self._waiting) == 1 else None)
+                    waiter = self._waiting.pop(identity, None)
+                if waiter is None:
+                    failure = ServiceError('RUNTIME_INTERRUPTED', 'A model reply matched no waiting request.')
+                else:
+                    waiter['reply'] = reply
+                    waiter['done'].set()
+                    continue
+            # The reply stream can no longer be attributed: every waiting request fails.
+            with self._waiting_lock:
+                self._closed = failure
+                waiters, self._waiting = list(self._waiting.values()), {}
+            for waiter in waiters:
+                waiter['failure'] = failure
+                waiter['done'].set()
+            return
 
 
 def main():
@@ -87,7 +143,8 @@ def main():
     if request.get('resumePath'):
         resume = json.loads(Path(request['resumePath']).read_text())
     context = Context(output, limits['outputBytes'], limits['responseBytes'],
-                      work_deadline=request.get('workDeadline'), resume=resume)
+                      work_deadline=request.get('workDeadline'), resume=resume,
+                      concurrency=limits.get('modelConcurrency', 1))
     stopped = threading.Event()
 
     def monitor():
@@ -95,7 +152,7 @@ def main():
             try:
                 context.check_output()
             except ServiceError as exc:
-                print(json.dumps({'type': 'error', 'error': exc.as_dict()}), flush=True)
+                context.send({'type': 'error', 'error': exc.as_dict()})
                 os._exit(75)
             except OSError:
                 # Main extraction reports I/O failures. A disappearing temporary
@@ -132,16 +189,20 @@ def main():
         stopped.set()
         monitor_thread.join()
         (output / 'extraction.json').write_bytes(metadata)
-        print(json.dumps({'type': 'complete'}), flush=True)
+        context.send({'type': 'complete'})
     except ServiceError as exc:
-        print(json.dumps({'type': 'error', 'error': exc.as_dict()}), flush=True)
+        context.send({'type': 'error', 'error': exc.as_dict()})
     except (MemoryError, OSError):
-        print(json.dumps({'type': 'error', 'error': ServiceError('RESOURCE_LIMIT', 'Parser resource limit or I/O failure.').as_dict()}), flush=True)
+        context.send({'type': 'error', 'error': ServiceError('RESOURCE_LIMIT', 'Parser resource limit or I/O failure.').as_dict()})
     except Exception:  # noqa: BLE001 -- process boundary must not disclose input content
-        print(json.dumps({'type': 'error', 'error': ServiceError('EXTRACTION_FAILED', 'Input could not be extracted.').as_dict()}), flush=True)
+        context.send({'type': 'error', 'error': ServiceError('EXTRACTION_FAILED', 'Input could not be extracted.').as_dict()})
     finally:
         stopped.set()
 
 
 if __name__ == '__main__':
     main()
+    # The reply reader may still wait on stdin and cannot be joined; interpreter
+    # teardown would then abort on its buffer lock. Every message is already sent.
+    sys.stdout.flush()
+    os._exit(0)
