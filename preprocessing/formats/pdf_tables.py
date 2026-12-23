@@ -28,6 +28,7 @@ __all__ = [
     "propose_regions",
     "recover_geometry",
     "validate_visual",
+    "expand_row_transcript",
     "word_occurrences",
 ]
 
@@ -266,6 +267,61 @@ def _edges(value, count):
             and all(a < b for a, b in pairwise(value)))
 
 
+def expand_row_transcript(data):
+    """Expand a row-array transcript into the cell form validated below.
+
+    A read written as one array per row is several times shorter than one object
+    per cell, and model latency follows output length. Spans anchor at their
+    top-left position; positions they cover must be "". A null needs no reason
+    unless ``unreadable`` gives one. Responses already in cell form pass through.
+    """
+    if not isinstance(data, dict) or "rows" not in data or "cells" in data:
+        return data
+    rows = data["rows"]
+    if not isinstance(rows, list) or any(not isinstance(row, list) for row in rows):
+        raise TypeError("rows must be an array of arrays")
+    width = len(rows[0]) if rows else 0
+    if any(len(row) != width for row in rows):
+        raise ValueError("every row must list the same number of positions")
+    if any(value is not None and not isinstance(value, str) for row in rows for value in row):
+        raise ValueError("row values must be strings or null")
+    spans, covered = {}, set()
+    for span in data.get("spans") or []:
+        if not (isinstance(span, list) and len(span) == 4 and all(_integer(v) for v in span)):
+            raise ValueError("spans must be [row, column, rowSpan, columnSpan]")
+        r, c, rs, cs = span
+        if r + rs - 1 > len(rows) or c + cs - 1 > width or (r, c) in spans or (r, c) in covered:
+            raise ValueError("span outside the grid or overlapping")
+        spans[(r, c)] = (rs, cs)
+        for row in range(r, r + rs):
+            for col in range(c, c + cs):
+                if (row, col) != (r, c):
+                    if (row, col) in spans or (row, col) in covered:
+                        raise ValueError("overlapping spans")
+                    covered.add((row, col))
+    reasons = {}
+    for item in data.get("unreadable") or []:
+        if not (isinstance(item, list) and len(item) == 3 and _integer(item[0]) and _integer(item[1])
+                and isinstance(item[2], str) and item[2].strip()):
+            raise ValueError("unreadable entries must be [row, column, reason]")
+        reasons[(item[0], item[1])] = item[2]
+    cells = []
+    for r, row in enumerate(rows, 1):
+        for c, text in enumerate(row, 1):
+            if (r, c) in covered:
+                if text not in ("", None):
+                    raise ValueError("a position covered by a span must be empty")
+                continue
+            rs, cs = spans.get((r, c), (1, 1))
+            cell = {"row": r, "column": c, "text": text, "rowSpan": rs, "columnSpan": cs}
+            if (r, c) in reasons:
+                cell["unreadableReason"] = reasons[(r, c)]
+            cells.append(cell)
+    expanded = {key: value for key, value in data.items() if key not in {"rows", "spans", "unreadable"}}
+    expanded.update(rowCount=len(rows), columnCount=width, cells=cells)
+    return expanded
+
+
 def validate_visual(response, id: str, page: int, bounds, model=None, *,
                     max_rows: int | None = None, max_columns: int | None = None,
                     max_grid_cells: int | None = None) -> dict:
@@ -289,7 +345,7 @@ def validate_visual(response, id: str, page: int, bounds, model=None, *,
     result = {"valid": False, "candidate": None, "raw": deepcopy(response), "errors": [],
               "discardedEdges": [], "resourceLimit": None}
     try:
-        data = json.loads(response) if isinstance(response, str) else response
+        data = expand_row_transcript(json.loads(response) if isinstance(response, str) else response)
         if not isinstance(data, dict) or not isinstance(data.get("tablePresent"), bool):
             raise TypeError("tablePresent must be a boolean")
         nr, nc = data.get("rowCount"), data.get("columnCount")
