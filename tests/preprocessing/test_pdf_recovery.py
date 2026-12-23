@@ -761,6 +761,106 @@ def test_scout_refinement_reextracts_borderless_regions_from_one_word_inventory(
     assert len(assigned) == 12 and len(set(assigned)) == 12 and set(assigned) <= word_ids
 
 
+def test_scout_refinement_keeps_zebra_table_instead_of_its_shaded_rows(tmp_path):
+    from PIL import Image
+    from reportlab.lib.utils import ImageReader
+    from reportlab.pdfgen import canvas
+    path = tmp_path / "zebra.pdf"
+    rows = [["Oxide", "Gr1", "Gr2"]] + [[f"Ox{r}", f"{r}.10", f"{r}.20"] for r in range(1, 7)]
+    pdf = canvas.Canvas(str(path), pagesize=(300, 400))
+    for r, row in enumerate(rows):
+        y = 350 - 14 * r
+        if r % 2:
+            pdf.setFillGray(.9)
+            for c in range(3):
+                pdf.rect(20 + 80 * c, y - 4, 80, 14, stroke=0, fill=1)
+            pdf.setFillGray(0)
+        for c, value in enumerate(row):
+            pdf.drawString(25 + 80 * c, y, value)
+    # An unclaimed image is what sends this page to the scout.
+    pdf.drawImage(ImageReader(Image.new("RGB", (50, 50), "red")), 20, 50, 100, 100)
+    pdf.showPage()
+    pdf.save()
+    scout = {"tables": [{"bounds": [60, 85, 880, 360]}]}
+
+    class Scouted(Context):
+        def model(self, operation, refs):
+            reply = super().model(operation, refs)
+            if operation["kind"] == "table-scout":
+                reply["text"] = json.dumps(scout)
+            elif operation["kind"] != "figure-ocr":
+                reply["text"] = visual(rows)
+            return reply
+
+    context = Scouted()
+    result = extract({"path": str(path)}, tmp_path / "products", context)
+    assert "table-scout" in [c["kind"] for c in context.calls]
+    table, = result["tables"]
+    assert table["rows"] == len(rows)
+
+
+# The scout box starts below the note, or cuts the title and takes in the note.
+@pytest.mark.parametrize("scout_top", [100, 63])
+def test_scout_refinement_keeps_the_caption_of_the_table_it_replaces(tmp_path, scout_top):
+    from PIL import Image
+    from reportlab.lib.utils import ImageReader
+    from reportlab.pdfgen import canvas
+    path = tmp_path / "captioned.pdf"
+    rows = [["Oxide", "Gr1", "Gr2"]] + [[f"Ox{r}", f"{r}.10", f"{r}.20"] for r in range(1, 7)]
+    pdf = canvas.Canvas(str(path), pagesize=(300, 400))
+    pdf.drawString(25, 378, "Table 1. Oxide results")
+    pdf.drawString(25, 364, "[N, not detected]")
+    for r, row in enumerate(rows):
+        for c, value in enumerate(row):
+            pdf.drawString(25 + 80 * c, 350 - 14 * r, value)
+    # An unclaimed image is what sends this page to the scout.
+    pdf.drawImage(ImageReader(Image.new("RGB", (50, 50), "red")), 20, 50, 100, 100)
+    pdf.showPage()
+    pdf.save()
+    scout = {"tables": [{"bounds": [60, scout_top, 880, 360]}]}
+
+    class Scouted(Context):
+        def model(self, operation, refs):
+            reply = super().model(operation, refs)
+            if operation["kind"] == "table-scout":
+                reply["text"] = json.dumps(scout)
+            elif operation["kind"] != "figure-ocr":
+                reply["text"] = visual(rows)
+            return reply
+
+    result = extract({"path": str(path)}, tmp_path / "products", Scouted())
+    table, = result["tables"]
+    import csv
+    assert next(csv.reader((tmp_path / "products" / table["csvPath"]).open())) == rows[0]
+    assert table["rows"] == len(rows)
+    assert table["caption"] == "Table 1. Oxide results"
+    assert table["notes"] == ["[N, not detected]"]
+    # The occurrence, and with it the confirmation crop, starts below the note.
+    words = json.loads((tmp_path / "products/text/page_0001.json").read_text())["words"]
+    assert table["source"]["bounds"][1] > max(w["bbox"][3] for w in words if w["text"] == "detected]")
+
+
+@pytest.mark.parametrize(("rule", "first_row"), [((20, 260), ["", "Sample number", ""]), ((20, 120), ["Oxide", "Gr1", "Gr2"]), (None, ["Oxide", "Gr1", "Gr2"])])
+def test_heading_under_the_tables_top_rule_is_its_first_row(tmp_path, rule, first_row):
+    from reportlab.pdfgen import canvas
+    path = tmp_path / "ruled.pdf"
+    pdf = canvas.Canvas(str(path), pagesize=(300, 400))
+    pdf.drawString(25, 384, "Prose above the table")
+    if rule:
+        pdf.line(rule[0], 376, rule[1], 376)
+    pdf.drawString(105, 364, "Sample number")
+    for r, row in enumerate([["Oxide", "Gr1", "Gr2"]] + [[f"Ox{n}", f"{n}.10", f"{n}.20"] for n in range(1, 6)]):
+        for c, value in enumerate(row):
+            pdf.drawString(25 + 80 * c, 348 - 14 * r, value)
+    pdf.showPage()
+    pdf.save()
+    result = extract({"path": str(path)}, tmp_path / "products", Context(), vision="off")
+    table, = result["tables"]
+    import csv
+    rows = list(csv.reader((tmp_path / "products" / table["csvPath"]).open()))
+    assert rows[0] == first_row and rows[-1] == ["Ox5", "5.10", "5.20"]
+
+
 def test_unlocated_page_ocr_survives_failed_refinement_as_pending_fallback(tmp_path):
     from PIL import Image, ImageDraw
     from reportlab.lib.utils import ImageReader
