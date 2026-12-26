@@ -1,3 +1,5 @@
+from contextlib import closing
+
 import pytest
 
 from preprocessing.store import Store, encode
@@ -30,6 +32,18 @@ def test_empty_store(store):
     assert store.snapshot('missing') is None
     assert list(store.ready_summaries()) == []
     assert list(store.all()) == []
+
+
+def test_idle_queue_check_skips_finished_history():
+    with closing(Store(':memory:')) as store:
+        for number in range(1000):
+            add_job(store, number, state='succeeded')
+        # Allow ample SQLite instructions for a lookup, but not a visit to every row.
+        store.db.set_progress_handler(lambda: 1, 1000)
+        assert store.state_count('queued') == 0
+        store.db.set_progress_handler(None, 0)
+        add_job(store, 1000)
+        assert store.state_count('queued') == 1
 
 
 def test_admission_and_scheduling_follow_current_state_and_insertion_order(store):
