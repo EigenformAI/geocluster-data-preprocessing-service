@@ -94,6 +94,28 @@ async def test_different_server_version_blocks_admission_and_recovery_mutations(
         await engine.close()
 
 
+async def test_enveloped_info_version_mismatch_blocks_readiness_and_recovery(make):
+    engine, peer = make(version='2.0.19-geocluster.2')
+    original = peer.handle
+
+    async def handle(request):
+        if request.url.path == '/api/info':
+            return httpx.Response(200, json={'data': {'version': '2.0.20'}})
+        return await original(request)
+
+    engine._client = httpx.AsyncClient(transport=httpx.MockTransport(handle))
+    try:
+        readiness = await engine.ready(default_profile())
+        assert not readiness['ready']
+        assert readiness['compatibility']['classification'] == 'inconsistent'
+        assert readiness['compatibility']['httpVersion'] == '2.0.20'
+        assert 'version_observations_contradict' in readiness['compatibility']['warnings']
+        report = await engine.recover([pending_record(engine)])
+        assert not report['settled'] and 'version' in report['reason'].lower()
+    finally:
+        await engine.close()
+
+
 async def test_global_context_ready_without_models_but_explicit_selection_is_not(make):
     engine, peer = make(version=None)
     original = peer.handle

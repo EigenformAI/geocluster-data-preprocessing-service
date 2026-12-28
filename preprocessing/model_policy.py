@@ -289,11 +289,11 @@ class ModelPolicy:
         resolved['modelRequirements'] = copy.deepcopy(requirements)
         return resolved, selection
 
-    def pinned_hold(self, profile, catalog):
+    def pinned_hold(self, profile, catalog, *, existing_reason=None):
         policy, _, problem = self.snapshot()
-        # Stale/missing discovery is not fresh revocation of a durable selection.
+        # Stale/missing discovery does not revoke a job, and never clears an earlier hold.
         if problem:
-            return None
+            return existing_reason
         declarations = self._declarations()
         for reference in profile['models'].values():
             reason, _requirements = self._candidate(reference, profile, catalog, policy, declarations, pinned=True)

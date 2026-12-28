@@ -36,7 +36,7 @@ from .engine_evidence import (
     validate_session_ownership,
     validate_session_selection,
 )
-from .engine_version import VersionMismatch, compatibility, valid_version
+from .engine_version import VersionMismatch, compatibility, info_version, valid_version
 from .errors import ServiceError
 
 DEFAULT_RPC_SECONDS = 30
@@ -465,7 +465,7 @@ class OpenCodeServerEngine:
         d = self.descriptor if descriptor is None else descriptor
         prior = d.get('compatibility', {})
         try:
-            return compatibility(cli=prior.get('cliVersion'), http=info.get('version') if info is not None else None,
+            return compatibility(cli=prior.get('cliVersion'), http=info_version(info),
                                  descriptor=d['version'], warnings=prior.get('warnings', []))
         except VersionMismatch as error:
             failure = _error('PROVIDER_UNAVAILABLE', str(error))

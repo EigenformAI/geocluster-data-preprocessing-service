@@ -92,6 +92,7 @@ async def test_held_oldest_does_not_starve_and_stale_policy_does_not_hold(tmp_pa
         first, _ = await service.submit(str(uuid.uuid4()), body)
         policy['allowed_model_ids'] = ['b']
         second, _ = await service.submit(str(uuid.uuid4()), body)
+        third, _ = await service.submit(str(uuid.uuid4()), body)
         assert (await service._next_eligible_queued())['id'] == second['id']
         assert service.get(first['id'])['hold']['reason'] == 'model_not_accepted'
         assert service.get(first['id'])['state'] == 'queued'
@@ -111,8 +112,10 @@ async def test_held_oldest_does_not_starve_and_stale_policy_does_not_hold(tmp_pa
         assert service.get(first['id'])['state'] == 'queued'
         policy['fetched_at_monotonic_ms'] = 0
         service.model_policy.clock_ms = lambda: 120001
-        assert (await service._next_eligible_queued())['id'] == first['id']
-        assert service.get(first['id']).get('hold') is None
+        # Stale policy never clears an existing revocation hold, and does not hold an unrevoked job.
+        assert (await service._next_eligible_queued())['id'] == third['id']
+        assert service.get(first['id'])['hold']['reason'] == 'model_not_accepted'
+        assert service.get(third['id']).get('hold') is None
         caps = await service.refresh_capabilities()
         assert caps['dependency']['ready'] is False
         assert caps['dependency']['executionReady'] is True
@@ -121,6 +124,7 @@ async def test_held_oldest_does_not_starve_and_stale_policy_does_not_hold(tmp_pa
             await service.submit(str(uuid.uuid4()), body)
         assert (await service.submit(first['submissionKey'], body))[1]
         assert (await service.cancel(first['id']))['state'] == 'cancelled'
+        assert (await service.cancel(third['id']))['state'] == 'cancelled'
     finally:
         await service.close()
 
@@ -328,6 +332,7 @@ async def test_diagnostic_hold_persistence_failure_blocks_admission_until_retry(
 
 async def test_capabilities_idle_failure_stale_evidence_and_coalesced_readers(tmp_path):
     service, engine, policy = await setup(tmp_path)
+    service.observation_max_age_ms = 150
     try:
         before = len(engine.reads)
         observations = await asyncio.gather(*(service.refresh_capabilities() for _ in range(32)))
@@ -336,9 +341,11 @@ async def test_capabilities_idle_failure_stale_evidence_and_coalesced_readers(tm
         times = {c['dependency']['observedAt'] for c in observations}
         assert len(times) == 1
         assert 'http_version_missing' in observations[0]['dependency']['compatibility']['warnings']
-        await asyncio.sleep(.04)
+        await asyncio.sleep(.18)
         cached = service.capabilities()['dependency']
         assert cached['ready'] is False and cached['executionReady'] is False
+        assert cached['state'] == 'unavailable'
+        assert 'stale' in cached.get('reason', '').lower()
         assert cached['observedAt'] in times
         engine.available = False
         assert (await service.refresh_capabilities())['dependency']['executionReady'] is False
@@ -381,5 +388,63 @@ async def test_failed_insertion_sends_no_prompt_and_pinned_failure_never_rotates
         assert engine.dispatched == ['proxy/a']
         assert service.get(job['id'])['profile']['models']['vision'] == 'proxy/a'
         assert json.loads((service.private / 'engine-lease.json').read_text())['entries'] == []
+    finally:
+        await service.close()
+
+
+async def test_stale_policy_retains_revocation_hold_but_clears_recovered_catalog_hold(tmp_path):
+    service, engine, policy = await setup(tmp_path)
+    service.observation_max_age_ms = 5000
+    clock = [policy['fetched_at_monotonic_ms']]
+    service.model_policy.clock_ms = lambda: clock[0]
+    body = {'source': {'kind': 'workspace-file', 'path': 'source.csv'}}
+    try:
+        (tmp_path / 'source.csv').write_text('a,b\n1,2\n')
+        job, _ = await service.submit(str(uuid.uuid4()), body)
+        assert job['profile']['models']['vision'] == 'proxy/a'
+
+        # Fresh revocation holds the queued job.
+        policy['allowed_model_ids'] = ['b', 'c']
+        assert await service._next_eligible_queued() is None
+        assert service.get(job['id'])['hold'] == {'reason': 'model_not_accepted', 'selectedModel': 'proxy/a'}
+
+        # Once the same policy becomes stale, the revocation hold must stay in place,
+        # even if the engine catalog transiently drops and later recovers the model.
+        saved_catalog = copy.deepcopy(engine.catalog)
+        engine.catalog = []
+        assert await service._next_eligible_queued() is None
+        assert service.get(job['id'])['hold'] == {'reason': 'model_not_accepted', 'selectedModel': 'proxy/a'}
+
+        clock[0] += 200_000
+        engine.catalog = saved_catalog
+        assert await service._next_eligible_queued() is None
+        assert service.get(job['id'])['hold'] == {'reason': 'model_not_accepted', 'selectedModel': 'proxy/a'}
+
+        # Fresh re-authorization clears the hold.
+        policy['allowed_model_ids'] = ['a', 'b', 'c']
+        policy['fetched_at_monotonic_ms'] = clock[0]
+        assert (await service._next_eligible_queued())['id'] == job['id']
+        assert service.get(job['id'])['hold'] is None
+
+        # A catalog-only hold (missing from catalog or failed probe) must still clear
+        # when the model returns to the engine catalog, even under a stale policy.
+        engine.catalog = [m for m in saved_catalog if m['id'] != 'a']
+        assert await service._next_eligible_queued() is None
+        assert service.get(job['id'])['hold'] == {'reason': 'selected_model_unavailable', 'selectedModel': 'proxy/a'}
+
+        clock[0] += 200_000
+        engine.catalog = saved_catalog
+        assert (await service._next_eligible_queued())['id'] == job['id']
+        assert service.get(job['id'])['hold'] is None
+
+        # Failed probe (no 'models' key -> model_unavailable_or_ambiguous) also clears once engine recovers.
+        policy['fetched_at_monotonic_ms'] = clock[0]
+        service._observation = {'ready': False, 'observedAt': None}
+        await service._update_job_holds()
+        assert service.get(job['id'])['hold'] == {'reason': 'model_unavailable_or_ambiguous', 'selectedModel': 'proxy/a'}
+
+        clock[0] += 200_000
+        assert (await service._next_eligible_queued())['id'] == job['id']
+        assert service.get(job['id'])['hold'] is None
     finally:
         await service.close()
