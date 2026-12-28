@@ -24,6 +24,14 @@ def valid_version(value):
             and re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+(?:[-+][A-Za-z0-9_.+-]+)?', value) is not None)
 
 
+def info_version(body):
+    """Read version from a flat or data-enveloped /api/info JSON object."""
+    if not isinstance(body, dict):
+        return None
+    payload = body['data'] if isinstance(body.get('data'), dict) else body
+    return payload.get('version')
+
+
 def compatibility(*, cli=None, http=None, descriptor=None, warnings=()):
     values = {'cliVersion': cli, 'httpVersion': http, 'descriptorVersion': descriptor}
     observed = [value for value in values.values() if valid_version(value)]

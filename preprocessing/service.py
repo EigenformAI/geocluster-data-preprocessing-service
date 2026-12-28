@@ -801,10 +801,19 @@ class Service:
                 self.active = None
 
     def _job_hold(self, job):
-        reason = self._selection_error(job['profile'])
-        if reason is None and self.model_policy is not None:
-            reason = self.model_policy.pinned_hold(job['profile'], self._observation.get('models', []))
-        return reason
+        catalog_reason = self._selection_error(job['profile'])
+        if self.model_policy is None:
+            return catalog_reason
+        existing = (job.get('hold') or {}).get('reason')
+        # Catalog-only holds reflect engine availability, not a backend policy revocation.
+        catalog_only = ('selected_model_unavailable', 'model_unavailable_or_ambiguous')
+        policy_hold = None if existing in catalog_only else existing
+        policy_reason = self.model_policy.pinned_hold(
+            job['profile'], self._observation.get('models', []), existing_reason=policy_hold,
+        )
+        if policy_reason == 'model_unavailable_or_ambiguous':
+            return policy_hold or catalog_reason or policy_reason
+        return policy_reason or catalog_reason
 
     async def _update_job_holds(self):
         try:
@@ -1509,6 +1518,9 @@ class Service:
             dependency['ready'] = dependency.get('executionReady') is True and selection['selectedModel'] is not None
         if not self._observation_fresh():
             dependency.update(ready=False, executionReady=False)
+            if dependency.get('state') not in ('unconfigured', 'admin-only'):
+                dependency['state'] = 'unavailable'
+                dependency['reason'] = 'OpenCode context observation failed or is stale; check authenticated engine identity, extraction context and ownership.'
         if self.settlement_unknown or self.lease_expired:
             dependency.update(ready=False, executionReady=False, state='blocked',
                               reason='Owned engine work has not been confirmed settled; reconcile engine ownership.')

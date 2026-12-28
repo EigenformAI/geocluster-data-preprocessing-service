@@ -429,5 +429,29 @@ def test_writable_or_nonroot_regular_file_rejected_even_with_trusted_directories
     monkeypatch.setattr(os, 'fstat', trust_directories)
     path = tmp_path / 'projection.json'
     path.write_text('{"allowed":true}')
+    path.chmod(0o660)
     with pytest.raises(ValueError):
         read_trusted_json(path)
+
+
+def test_pinned_hold_keeps_existing_hold_when_policy_becomes_stale():
+    policy, declarations, catalog = evidence()
+    clock = [2000]
+    selection = make_policy(policy, declarations)
+    selection.clock_ms = lambda: clock[0]
+    pinned, _choice = selection.resolve(profile('proxy/a'), catalog)
+    assert pinned is not None
+
+    policy['allowed_model_ids'] = ['b', 'c']
+    hold_reason = selection.pinned_hold(pinned, catalog)
+    assert hold_reason == 'model_not_accepted'
+
+    # Policy ages past max_age_ms without a fresh grant.
+    clock[0] = 200000
+    assert selection.pinned_hold(pinned, catalog) is None
+    assert selection.pinned_hold(pinned, catalog, existing_reason=hold_reason) == 'model_not_accepted'
+
+    # A fresh policy restoring the model clears the hold.
+    policy['allowed_model_ids'] = ['a', 'b', 'c']
+    policy['fetched_at_monotonic_ms'] = clock[0]
+    assert selection.pinned_hold(pinned, catalog, existing_reason=hold_reason) is None
