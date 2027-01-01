@@ -811,6 +811,33 @@ async def test_operations_up_to_model_concurrency_are_in_flight_at_once(make):
         await engine.close()
 
 
+@pytest.mark.parametrize('state', ['prepared', 'dispatch_intent', 'admitted', 'evidence', 'cleanup_pending'])
+async def test_a_healthy_model_call_never_makes_the_engine_look_unavailable(make, state):
+    """New files are accepted while another file is being read, up to the end of each call."""
+    engine, peer = make()
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def persist(oid, jid, patch):
+        if patch.get('state') == state:
+            entered.set()
+            await release.wait()
+        await peer.persist(oid, jid, patch)
+
+    engine.bind(persist)
+    # The cleanup budget also covers the time this test holds the call open.
+    engine.cancel_seconds = 5
+    task = asyncio.create_task(start(engine))
+    try:
+        await asyncio.wait_for(entered.wait(), 1)
+        observed = await engine.ready()
+        assert observed['ready'] is True, observed.get('reason')
+        release.set()
+        assert (await task)['text'] == 'transcribed 42'
+    finally:
+        release.set()
+        await engine.close()
+
+
 async def test_serial_profile_still_admits_one_operation(make):
     engine, peer = make()
     entered, release = asyncio.Event(), asyncio.Event()

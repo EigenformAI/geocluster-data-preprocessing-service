@@ -28,6 +28,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from .contracts import MODEL_IMAGE_BYTES
 from .engine_evidence import (
     EvidenceError,
     deny_all,
@@ -180,7 +181,7 @@ class _Inputs:
             raise _error('INPUT_LIMIT', 'A bounded nonempty extraction prompt is required.', 'change-input')
         if len(refs) > _positive(limits.get('modelImages', 4), 'modelImages'):
             raise _error('INPUT_LIMIT', 'Too many images in one model operation.', 'change-input')
-        budget = int(_positive(limits.get('modelImageBytes', 8 * 1024**2), 'modelImageBytes'))
+        budget = int(_positive(limits.get('modelImageBytes', MODEL_IMAGE_BYTES), 'modelImageBytes'))
         pixels = _positive(limits.get('pixels', 16_000_000), 'pixels')
         files = []
         for ref in refs:
@@ -425,12 +426,9 @@ class OpenCodeServerEngine:
             return {**result, 'reason': refresh_error}
         def blocking(identity, op):
             # A binding left by an earlier operation, or one in doubt, blocks new work.
-            if self._active.get(identity) is not op or op.persistence_failed or op.uncertain:
-                return True
-            # Another operation in flight settles its own session; it does not block this start.
-            if starting is not None and op is not starting:
-                return False
-            return op.cleanup_attempted or op.record.get('state') not in ('prepared', 'dispatch_intent', 'admitted')
+            # A healthy operation settles its own session, cleanup included, so it does
+            # not: every call passes through cleanup, and files submitted then are refused.
+            return self._active.get(identity) is not op or op.persistence_failed or op.uncertain
         pending = any(blocking(identity, op) for identity, op in self._known.items())
         if self._closed or pending or self._recovering or self._recovery_blocked:
             return {**result, 'reason': 'The connection is closed or owned cleanup is pending.'}

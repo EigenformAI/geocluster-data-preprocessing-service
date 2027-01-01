@@ -16,7 +16,7 @@ from test_table_recovery_service import (
 
 from preprocessing.contracts import default_profile
 from preprocessing.errors import ServiceError
-from preprocessing.formats.pdf import PDFAdapter
+from preprocessing.formats.pdf import PDFAdapter, Renderer
 from preprocessing.indexes import build_indexes
 from preprocessing.results import make_manifest
 from preprocessing.service import Service
@@ -276,3 +276,32 @@ async def test_resume_retries_only_description_using_published_page_and_force_re
         assert sealed_tree(service, parent)[1] == before
     finally:
         await service.close()
+
+
+@pytest.mark.parametrize('rotated', [False, True])
+def test_photographed_pages_are_sent_within_the_model_image_limit(tmp_path, rotated):
+    """A camera photo saved as a PDF renders to far more bytes than a model call accepts."""
+    import os
+    budget = 300_000
+    photo = Image.frombytes('RGB', (600, 800), os.urandom(600 * 800 * 3))
+    pdf = canvas.Canvas(str(tmp_path / 'source.pdf'), pagesize=(600, 800))
+    pdf.drawImage(ImageReader(photo), 0, 0, 600, 800)
+    pdf.showPage()
+    pdf.save()
+    renderer = Renderer(str(tmp_path / 'source.pdf'), 16_000_000, budget)
+    try:
+        whole = renderer.render(0, tmp_path / 'page.png')
+        region = renderer.render_region(0, tmp_path / 'region.png', [60, 80, 360, 480], orientation=90 if rotated else 0)
+    finally:
+        renderer.close()
+    for name, render in (('page.png', whole), ('region.png', region)):
+        assert (tmp_path / name).stat().st_size <= budget
+        with Image.open(tmp_path / name) as image:
+            assert image.size == (render['width'], render['height'])
+    assert renderer.whole_page({'bounds': {'bbox': [0, 0, 600, 800]}},
+                               {'source': {'bounds': {'bbox': [0, 0, 600, 800]}}, 'render': whole})
+    # Positions in the smaller image still map to the same place on the page.
+    a, b, c, d, e, f = region['imageToPage']
+    corners = [(a * x + c * y + e, b * x + d * y + f) for x, y in ((0, 0), (region['width'], region['height']))]
+    assert sorted(v[0] for v in corners) == pytest.approx([60, 360], abs=2)
+    assert sorted(v[1] for v in corners) == pytest.approx([80, 480], abs=2)

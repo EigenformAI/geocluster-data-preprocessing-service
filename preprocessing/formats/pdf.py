@@ -10,7 +10,7 @@ from importlib.metadata import version
 from pathlib import Path
 from typing import Protocol
 
-from preprocessing.contracts import Extraction, ExtractionContext
+from preprocessing.contracts import MODEL_IMAGE_BYTES, Extraction, ExtractionContext
 from preprocessing.errors import ServiceError
 
 from .common import (
@@ -172,8 +172,8 @@ class NativeFigureDetector:
 
 
 class Renderer:
-    def __init__(self, source, pixel_limit):
-        self.source, self.pixel_limit, self.document = source, pixel_limit, None
+    def __init__(self, source, pixel_limit, byte_limit=MODEL_IMAGE_BYTES):
+        self.source, self.pixel_limit, self.byte_limit, self.document = source, pixel_limit, byte_limit, None
         self.cached = None
 
     def _page_image(self, page_index, media_box):
@@ -229,13 +229,30 @@ class Renderer:
             if rectangle[0] >= rectangle[2] or rectangle[1] >= rectangle[3]:
                 raise ServiceError("INVALID_INPUT", "Figure bounds do not intersect the rendered page.")
             image = image.crop(rectangle)
+        owned = bbox is not None
         try:
             target.parent.mkdir(parents=True, exist_ok=True)
             image.save(target, "PNG", compress_level=1)
+            while self._too_heavy(target):
+                # Photographs compress poorly. Send a smaller image, not an unusable one.
+                width = math.floor(image.width * self._lighter(target))
+                height = math.ceil(image.height * width / image.width)
+                scale *= width / image.width
+                smaller = image.resize((width, height))
+                if owned:
+                    image.close()
+                image, owned = smaller, True
+                image.save(target, "PNG", compress_level=1)
             return {"width": image.width, "height": image.height, "pixelsPerPoint": scale}
         finally:
-            if bbox is not None:
+            if owned:
                 image.close()
+
+    def _too_heavy(self, path):
+        return path.stat().st_size > self.byte_limit
+
+    def _lighter(self, path):
+        return .95 * math.sqrt(self.byte_limit / path.stat().st_size)
 
     def white_images(self, page_index, page):
         """Exclude only wholly white, fully sampled embedded images. Fail open."""
@@ -330,6 +347,9 @@ class Renderer:
                                    270: [b, -a, d, -c, f, w - e]}[orientation]
                     inverse = invert(forward)
                     image.save(target, "PNG", compress_level=1)
+                    if self._too_heavy(target):
+                        return self.render_region(page_index, target, bbox, dpi=dpi * self._lighter(target),
+                                                  orientation=orientation, media_box=media_box)
                     return {"width": image.width, "height": image.height, "pixelsPerPoint": scale,
                             "dpi": dpi, "orientation": orientation, "cropMargin": 0,
                             "pageToImage": forward, "imageToPage": inverse,
@@ -386,7 +406,7 @@ class PDFAdapter:
                                      "promptVersion": profile.get("promptVersion", "1")})
         if isinstance(detector, NativeFigureDetector):
             result["provenance"]["figureDetectorOptions"] = dict(detector.options)
-        renderer = Renderer(snapshot["path"], limits["pixels"])
+        renderer = Renderer(snapshot["path"], limits["pixels"], limits.get("modelImageBytes", MODEL_IMAGE_BYTES))
         # As in the worker and engine: a profile without the limit stays serial.
         concurrency = profile.get("limits", {}).get("modelConcurrency", 1)
         if type(concurrency) is not int or not 1 <= concurrency <= 8:

@@ -54,6 +54,9 @@ class FormatAdapter(Protocol):
                 context: ExtractionContext) -> Extraction: ...
 
 
+# Total image bytes in one model request, unless the profile sets modelImageBytes.
+MODEL_IMAGE_BYTES = 8 * 1024 * 1024
+
 DEFAULT_LIMITS = {
     "inputBytes": 256 * 1024 * 1024, "outputBytes": 512 * 1024 * 1024,
     "expandedBytes": 512 * 1024 * 1024, "pages": 1000,
