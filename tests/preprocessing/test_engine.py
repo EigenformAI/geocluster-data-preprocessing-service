@@ -814,22 +814,20 @@ async def test_cancel_without_binding_after_failed_recovery_cannot_claim_settlem
     await engine.close()
 
 
-async def test_active_unknown_outcome_blocks_readiness_while_persistence_is_pending(make):
-    engine, peer = make('prompt-lost')
-    entered, release = asyncio.Event(), asyncio.Event()
-
-    async def persist(oid, jid, patch):
-        if patch['state'] == 'outcome_unknown':
-            entered.set()
-            await release.wait()
-        await peer.persist(oid, jid, patch)
-
-    engine.bind(persist)
-    task = asyncio.create_task(start(engine))
-    await entered.wait()
-    assert not (await engine.ready(default_profile()))['ready']
-    release.set()
-    assert (await task)['text'] == 'transcribed 42'
+async def test_other_work_continues_while_one_prompt_is_unanswered(make):
+    engine, peer = make('prompt-absent')
+    profile = default_profile()
+    profile['limits'] = {**profile['limits'], 'modelConcurrency': 2}
+    lost = asyncio.create_task(start(engine, profile))
+    while not any(patch['state'] == 'outcome_unknown' for patch in peer.patches):
+        await asyncio.sleep(.001)
+    peer.fault = ''
+    assert (await start(engine, profile, job='other'))['text'] == 'transcribed 42'
+    assert not lost.done()
+    assert (await engine.cancel('job'))['settled'] is True
+    with pytest.raises(ServiceError):
+        await lost
+    assert peer.sessions == {}
     await engine.close()
 
 

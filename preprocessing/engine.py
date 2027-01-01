@@ -223,7 +223,6 @@ class _Operation:
     owned: bool = False
     persistence_failed: bool = False
     cleanup_attempted: bool = False
-    uncertain: bool = False
     # Cleanup budget. With N operations in flight the server also finishes N-1 other
     # answers, which can stall it for seconds, so the budget is cancel_seconds * N.
     settle_seconds: float | None = None
@@ -424,12 +423,10 @@ class OpenCodeServerEngine:
         result['compatibility'] = self._version_evidence(None, d)
         if refresh_error:
             return {**result, 'reason': refresh_error}
-        def blocking(identity, op):
-            # A binding left by an earlier operation, or one in doubt, blocks new work.
-            # A healthy operation settles its own session, cleanup included, so it does
-            # not: every call passes through cleanup, and files submitted then are refused.
-            return self._active.get(identity) is not op or op.persistence_failed or op.uncertain
-        pending = any(blocking(identity, op) for identity, op in self._known.items())
+        # A binding left by an operation that ended unsettled blocks new work. An active
+        # operation settles its own session, even when a request of it was lost.
+        pending = any(self._active.get(identity) is not op or op.persistence_failed
+                      for identity, op in self._known.items())
         if self._closed or pending or self._recovering or self._recovery_blocked:
             return {**result, 'reason': 'The connection is closed or owned cleanup is pending.'}
         if d['recovery']['managed'] and not d['recovery']['extractionExcluded']:
@@ -601,15 +598,13 @@ class OpenCodeServerEngine:
             try:
                 await self._http('POST', '/api/session', payload=create)
             except ServiceError:
-                # No repeat create: known-ID readback is the only reconciliation.
-                op.uncertain = True
+                pass  # No repeat create: known-ID readback is the only reconciliation.
             info = await self._http('GET', op.path, missing=True)
             if info is None:
                 raise _unknown()
             validate_session_ownership(info, record)
             op.owned = True
             validate_session_selection(info, record)
-            op.uncertain = False
             await self._children(op)
             if op.cancel.is_set():
                 raise _error('RUNTIME_INTERRUPTED', 'The model operation was cancelled.', 'none')
@@ -624,7 +619,6 @@ class OpenCodeServerEngine:
                     raise _unknown()
                 await self._patch(op, state='admitted', admissionAcknowledged=True)
             except ServiceError as error:
-                op.uncertain = True
                 if op.persistence_failed:
                     raise
                 await self._patch(op, state='outcome_unknown', errorCode=error.code)
@@ -672,7 +666,6 @@ class OpenCodeServerEngine:
             if not op.mutated:
                 await self._not_dispatched(op)
             if op.mutated and not op.persistence_failed:
-                op.uncertain = True
                 with contextlib.suppress(ServiceError):
                     await self._patch(op, state='outcome_unknown', errorCode=error.code)
                 if op.owned and op.record['id'] in self._known and not op.cleanup_attempted:
@@ -687,7 +680,6 @@ class OpenCodeServerEngine:
             raise
         except asyncio.CancelledError:
             op.cancel.set()
-            op.uncertain = op.mutated
             if not op.mutated:
                 await self._not_dispatched(op)
             # HTTP mutation handlers can outlive the cancelled request. Keep the
