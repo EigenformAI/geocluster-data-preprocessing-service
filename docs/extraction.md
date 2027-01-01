@@ -37,6 +37,21 @@ independent agreeing reads under the existing comparison rules. Source headers
 remain rows. A source header plus three data rows has four logical rows and
 `header: "not-inferred"`.
 
+## Partial documents
+
+One page or table that cannot be read does not discard the rest of the document.
+The result is `partial`, and a finding names the page:
+
+- `PAGE_EXTRACTION_FAILED`: the page's own text could not be read. Page images and
+  model reads are still used.
+- `TABLE_TOO_LARGE`: a table row is too tall, or the table too wide, to read at
+  `renderDpi` within the pixel limit. The table keeps any native rows with
+  `confirmation.state: "failed"`. It is not read at a lower resolution.
+
+Page and table images are sized to fit one model request. Photographed pages can
+therefore be sent at fewer pixels per point than other pages. Each image's
+`render` record gives its actual scale.
+
 ## Full-page figure evidence
 
 A detected figure can cover the entire page. If the native detector reports

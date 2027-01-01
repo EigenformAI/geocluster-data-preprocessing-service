@@ -31,6 +31,9 @@ from .pdf_tables import (
     word_occurrences,
 )
 
+# One table's outcome, not the document's: every other page and table is still published.
+TABLE_TOO_LARGE = "TABLE_TOO_LARGE"
+
 READ_PROMPT = (
     'Independently transcribe this source table image. Do not infer, correct or normalize values. '
     'Include all visible headers and sparse rows. Preserve numeric spelling, signs, units and leading zeros. '
@@ -469,7 +472,9 @@ class PDFRecovery:
         else:
             self.check_work()
             self.base_words = word_occurrences(number, [{"text": w["text"], "bbox": [w["x0"] - page.bbox[0],
-                w["top"] - page.bbox[1], w["x1"] - page.bbox[0], w["bottom"] - page.bbox[1]]} for w in self.native_words(page)])
+                w["top"] - page.bbox[1], w["x1"] - page.bbox[0], w["bottom"] - page.bbox[1]]} for w in self.native_words(page)
+                # A glyph without area has no position in a table. The page text keeps it.
+                if w["x1"] > w["x0"] and w["bottom"] > w["top"]])
         return self.base_words
 
     def ruled_candidate(self, page, table, words, inverted, *, exclude_blank=False):
@@ -1220,7 +1225,7 @@ class PDFRecovery:
         scale = self.policy["renderDpi"] / 72
         max_height = math.floor(self.limits["pixels"] / math.ceil((framed[2] - framed[0]) * scale)) / scale - 1
         if max_height <= 0:
-            raise ServiceError("RESOURCE_LIMIT", "Table is too wide for target DPI.")
+            raise ServiceError(TABLE_TOO_LARGE, "Table is too wide for target DPI.")
         if framed[3] - framed[1] > max_height:
             try:
                 bands = self.comparison_view(item["selected"], item)["rowBands"]
@@ -1247,7 +1252,7 @@ class PDFRecovery:
                     plan["seams"].append({"tileIds": [first["id"], second["id"]], "overlap": overlap,
                                           "position": sum(overlap) / 2})
             except ValueError as exc:
-                raise ServiceError("RESOURCE_LIMIT", "A complete table row cannot fit at target DPI within the pixel limit.") from exc
+                raise ServiceError(TABLE_TOO_LARGE, "A complete table row cannot fit at target DPI within the pixel limit.") from exc
         else:
             plan = {"bounds": framed, "tiles": [{"id": "tile_0001", "bounds": framed}], "seams": []}
         for tile in plan["tiles"]:
@@ -1258,7 +1263,17 @@ class PDFRecovery:
         return plan
 
     def read(self, item, pass_id, kind):
-        plan = self.read_plan(item, pass_id, kind)
+        try:
+            plan = self.read_plan(item, pass_id, kind)
+        except ServiceError as exc:
+            if exc.code != TABLE_TOO_LARGE:
+                raise
+            if item["unit"].get("reason") != TABLE_TOO_LARGE:
+                finding(self.result, TABLE_TOO_LARGE, f"A table on page {item['page']} is too large to check against the page image.",
+                        sourcePages=[item["page"]])
+            self.handle_error(exc, item["unit"])
+            item["unit"]["activePass"] = None
+            return None
         reads = []
         units = []
         for tile in plan["tiles"]:
@@ -1542,7 +1557,7 @@ class PDFRecovery:
                         unit["activePass"] = None
                         self.compare(item, visual)
                     else:
-                        if unit["readPasses"][unit["activePass"]].get("operationsCompleted"):
+                        if unit["readPasses"].get(unit["activePass"], {}).get("operationsCompleted"):
                             unit["activePass"] = None
                             continue
                         break
@@ -1613,6 +1628,12 @@ class PDFRecovery:
                             if item["path"] == path:
                                 item.update(kind="superseded-table-evidence", reason="Occurrence absent after invalidated discovery")
         for page, record in self.records.items():
+            native = self.units[f"p{page:04d}:native"]
+            if native["state"] != "completed":
+                # Work that finished without the page's own text did not depend on it.
+                for unit in self.units.values():
+                    if unit["state"] == "completed" and native["id"] in unit["dependencies"]:
+                        unit["dependencies"] = [d for d in unit["dependencies"] if d != native["id"]]
             dependencies = [u["id"] for u in self.units.values() if u["source"]["page"] == page and u["kind"] != "page-complete" and u["state"] not in {"not_applicable", "superseded"}]
             complete = all(self.units[d]["state"] in {"completed", "not_applicable"} for d in dependencies) and record["outcome"] == "succeeded"
             self.unit(f"p{page:04d}:complete", "page-complete", page, dependencies=dependencies,

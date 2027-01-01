@@ -1238,13 +1238,66 @@ def test_ordinary_region_render_error_retains_partial_native_fallback(tmp_path, 
     assert next(s for s in result["stages"] if s["id"] == "table-confirmation")["state"] == "partial"
 
 
-def test_impossible_target_row_pixels_remain_strict_resource_error(tmp_path):
+def test_a_table_too_large_to_read_does_not_discard_the_document(tmp_path):
+    """The table keeps its native rows, unconfirmed. It is never read below the target DPI."""
+    from reportlab.pdfgen import canvas
+    path = tmp_path / "sheet.pdf"
+    pdf = canvas.Canvas(str(path), pagesize=(3000, 3000))
+    for size in (100, 1400):
+        for x in (20, 20 + size, 20 + 2 * size):
+            pdf.line(x, 2900 - 2 * size, x, 2900)
+        for y in (2900 - 2 * size, 2900 - size, 2900):
+            pdf.line(20, y, 20 + 2 * size, y)
+        for r, row in enumerate(ROWS):
+            for c, value in enumerate(row):
+                pdf.drawString(25 + size * c, 2880 - size * r, value)
+        pdf.showPage()
+    pdf.save()
+    context = Context()
+    result = extract({"path": str(path), "sha256": "0" * 64}, tmp_path / "products", context)
+    small, large = result["tables"]
+    assert (small["rows"], small["confirmation"]["state"]) == (2, "agreed")
+    assert (large["rows"], large["confirmation"]["state"]) == (2, "failed")
+    assert [c["sourceUnit"]["page"] for c in context.calls] == [1]
+    assert [f["sourcePages"] for f in result["findings"] if f["code"] == "TABLE_TOO_LARGE"] == [[2]]
+
+
+def test_a_word_without_area_does_not_cost_the_page_its_text(tmp_path, monkeypatch):
+    from pdfplumber.page import Page
+    original = Page.extract_words
+    def words(self, **kwargs):
+        found = original(self, **kwargs)
+        return [*found, {**found[0], "text": "|", "x1": found[0]["x0"]}]
+    monkeypatch.setattr(Page, "extract_words", words)
+    output = tmp_path / "products"
+    result = extract(pdf_source(tmp_path), output, Context())
+    assert not [f for f in result["findings"] if f["code"] == "PAGE_EXTRACTION_FAILED"]
+    assert result["tables"][0]["confirmation"]["state"] == "agreed"
+    assert "|" not in [w["text"] for w in json.loads((output / "text/page_0001.json").read_text())["words"]]
+
+
+def test_a_page_whose_text_cannot_be_read_still_publishes_the_document(tmp_path, monkeypatch):
+    original = PDFRecovery.native_words
+    def native_words(self, page):
+        if page.page_number == 1:
+            raise ValueError("malformed page")
+        return original(self, page)
+    monkeypatch.setattr(PDFRecovery, "native_words", native_words)
     profile = default_profile()
-    profile["limits"]["pixels"] = 20_000
-    with pytest.raises(ServiceError) as error:
-        PDFAdapter().extract(pdf_source(tmp_path), profile, tmp_path / "products", Context())
-    assert error.value.code == "RESOURCE_LIMIT"
-    assert "complete table row" in str(error.value)
+    profile["options"]["figureDescriptions"] = False
+    output = tmp_path / "products"
+    region = json.dumps({"tables": [{"bounds": [50, 150, 750, 400], "orientation": 0}]})
+    class Scout(Context):
+        def model(self, operation, refs):
+            reply = super().model(operation, refs)
+            return {**reply, "text": region} if operation["kind"] == "table-scout" else reply
+    result = PDFAdapter().extract(pdf_source(tmp_path, pages=2), profile, output, Scout())
+    manifest = seal_pdf(result, output, profile, "job")
+    assert {t["source"]["page"]: t["confirmation"]["state"] for t in manifest["tables"]} == {1: "agreed", 2: "agreed"}
+    assert [f["sourcePages"] for f in manifest["findings"] if f["code"] == "PAGE_EXTRACTION_FAILED"] == [[1]]
+    units = {u["id"]: u for u in json.loads((output / "work-plan.json").read_text())["units"]}
+    assert units["p0001:native"]["state"] == "failed" and units["p0001:complete"]["state"] != "completed"
+    assert units["p0002:complete"]["state"] == "completed"
 
 
 # Minimal native occurrences retained from the Dundas legend's INTENSITY panel.
