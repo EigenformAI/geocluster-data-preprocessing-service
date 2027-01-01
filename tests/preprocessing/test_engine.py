@@ -182,6 +182,60 @@ async def test_lost_ack_readback_never_replays_mutations(make, fault):
     await engine.close()
 
 
+async def test_prompt_that_never_arrived_does_not_block_later_work(make):
+    engine, peer = make('prompt-absent')
+    profile = default_profile()
+    profile['limits'] = {**profile.get('limits', {}), 'modelSeconds': .05}
+    with pytest.raises(ServiceError) as error:
+        await start(engine, profile)
+    assert error.value.settlement['settled'] is True
+    assert peer.sessions == {}
+    assert len([c for c in peer.calls if c[1].endswith('/prompt')]) == 1
+    peer.fault = ''
+    assert (await start(engine, job='next'))['text'] == 'transcribed 42'
+    await engine.close()
+
+
+async def test_lost_delete_acknowledgement_settles_when_the_session_is_gone(make):
+    engine, _ = make('delete-lost')
+    with pytest.raises(ServiceError) as error:
+        await start(engine)
+    assert error.value.settlement['settled'] is False
+    assert (await engine.cancel('job'))['settled'] is True
+    assert (await start(engine, job='next'))['text'] == 'transcribed 42'
+    await engine.close()
+
+
+async def test_requests_survive_a_server_that_closes_idle_connections(tmp_path):
+    # The server answers once per connection, then drops the next request on it,
+    # as a server does when its idle timeout expires while a request is in flight.
+    async def serve(reader, writer):
+        try:
+            await reader.readuntil(b'\r\n\r\n')
+            body = b'{"version":"2.0.19","data":[]}'
+            writer.write(b'HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n' % len(body) + body)
+            await writer.drain()
+            await reader.read(1)
+        except (asyncio.IncompleteReadError, ConnectionError):
+            pass
+        finally:
+            writer.close()
+
+    server = await asyncio.start_server(serve, '127.0.0.1', 0)
+    port = server.sockets[0].getsockname()[1]
+    engine = OpenCodeServerEngine({'serverUrl': f'http://127.0.0.1:{port}', 'password': 'private',
+        'version': '2.0.19', 'engineInstanceId': 'engine-1', 'mode': 'standalone', 'owner': 'test-owner',
+        'directory': str(tmp_path), 'contextVerified': True,
+        'recovery': {'managed': False, 'extractionExcluded': True, 'fencedGenerations': [],
+                     'deadEngineInstances': []}}, input_roots=[tmp_path], rpc_seconds=2)
+    try:
+        for _ in range(3):
+            assert await engine._http('GET', '/api/session') == []
+    finally:
+        await engine.close()
+        server.close()
+
+
 async def test_version_change_after_prompt_blocks_normal_cleanup_mutations(make):
     engine, peer = make()
     original = peer.transcript
@@ -199,15 +253,29 @@ async def test_version_change_after_prompt_blocks_normal_cleanup_mutations(make)
         await engine.close()
 
 
-async def test_lost_create_absence_retains_binding_and_blocks_next(make):
+async def test_session_create_that_times_out_does_not_block_later_work(make):
     engine, peer = make('create-absent')
     with pytest.raises(ServiceError) as error:
         await start(engine)
-    assert error.value.settlement['settled'] is False
-    with pytest.raises(ServiceError):
-        await start(engine, job='next')
+    # A late create can still add the empty session, so it is not reported as closed.
+    settlement = error.value.settlement
+    assert (settlement['settled'], settlement['sessionClosed']) == (True, False)
+    assert settlement['remoteOutcome'] == 'not-dispatched'
     assert len([c for c in peer.calls if c[:2] == ('POST', '/api/session')]) == 1
-    assert (await engine.cancel('job'))['settled'] is False
+    assert not peer.prompted.is_set()
+    peer.fault = ''
+    assert (await start(engine, job='next'))['text'] == 'transcribed 42'
+    await engine.close()
+
+
+async def test_recovery_settles_a_session_create_that_timed_out(make):
+    engine, peer = make()
+    record = {**pending_record(engine), 'dispatchIntent': False}
+    report = await engine.recover([record])
+    assert report['settled'] is True
+    assert report['operations'][0]['settlement']['remoteOutcome'] == 'not-dispatched'
+    assert not any(c[0] != 'GET' for c in peer.calls)
+    assert (await engine.ready(default_profile()))['ready']
     await engine.close()
 
 
@@ -365,22 +433,17 @@ async def test_image_hash_and_size_verified_before_network(make, tmp_path):
 
 
 async def test_recovery_requires_fencing_and_never_replays(make):
-    engine, peer = make('create-absent')
-    with pytest.raises(ServiceError):
-        await start(engine)
-    record = peer.records['op-job']
+    engine, peer = make()
+    record = {**pending_record(engine), 'generation': 'not-fenced'}
     report = await engine.recover([record])
     assert report['settled'] is False and 'fenc' in report['reason'].lower()
-    assert len([c for c in peer.calls if c[0] == 'POST']) == 1
+    assert not any(c[0] != 'GET' for c in peer.calls)
     await engine.close()
 
 
 async def test_replaced_engine_requires_confirmed_death_and_exclusion(make):
-    engine, peer = make('create-absent')
-    with pytest.raises(ServiceError):
-        await start(engine)
-    record = peer.records['op-job']
-    record['engineInstanceId'] = 'engine-old'
+    engine, peer = make()
+    record = {**pending_record(engine), 'engineInstanceId': 'engine-old'}
     assert not (await engine.recover([record]))['settled']
     engine.descriptor['recovery']['deadEngineInstances'].append('engine-old')
     report = await engine.recover([record])
@@ -517,7 +580,7 @@ def cleanup_receipt(record):
 
 
 @pytest.mark.parametrize('observed', [False, True])
-async def test_recovered_dispatch_requires_acknowledgement_or_cleanup_time_input(make, observed):
+async def test_recovered_dispatch_settles_without_replaying_the_prompt(make, observed):
     engine, peer = make()
     record = pending_record(engine)
     session = {'id': record['sessionId'], 'agent': record['agent'], 'model': record['model'],
@@ -528,15 +591,12 @@ async def test_recovered_dispatch_requires_acknowledgement_or_cleanup_time_input
                             'metadata': {'requestHash': record['requestHash']}}
     peer.sessions[record['sessionId']] = session
     report = await engine.recover([record])
-    assert report['settled'] is observed
-    assert report['operations'][0]['settlement']['settled'] is observed
+    assert report['settled'] is True
+    assert report['operations'][0]['settlement']['settled'] is True
     assert not any(c[1].endswith('/prompt') for c in peer.calls)
+    assert peer.sessions == {}
     if observed:
-        assert peer.sessions == {}
         assert report['operations'][0]['evidence']['text'] == 'transcribed 42'
-    else:
-        assert not any(c[0] != 'GET' for c in peer.calls)
-        assert record['sessionId'] in peer.sessions
     await engine.close()
 
 
@@ -741,12 +801,14 @@ async def test_pre_mutation_persistence_failure_retains_durable_no_mutation_proo
 
 async def test_cancel_aggregates_all_owned_settlements_for_job(make):
     engine, peer = make()
-    first = _Operation(pending_record(engine, 'op-unknown', 'ses_absent'))
+    first = _Operation(pending_record(engine, 'op-unknown', 'ses_foreign'))
     second = _Operation(pending_record(engine, 'op-complete', 'ses_complete'))
-    second.record['dispatchIntent'] = False
+    for op in (first, second):
+        op.record['dispatchIntent'] = False
     peer.sessions['ses_complete'] = {'id': 'ses_complete', 'agent': 'preprocessing', 'model': MODEL,
         'location': second.record['location'], 'metadata': {'preprocessing': operation_marker(second.record)},
         'permissions': DENY}
+    peer.sessions['ses_foreign'] = {**peer.sessions['ses_complete'], 'id': 'ses_foreign'}
     engine._known = {first.record['id']: first, second.record['id']: second}
     result = await engine.cancel('job')
     assert result['settled'] is False
@@ -762,21 +824,32 @@ async def test_cancel_without_binding_after_failed_recovery_cannot_claim_settlem
     await engine.close()
 
 
-async def test_active_unknown_outcome_blocks_readiness_while_persistence_is_pending(make):
-    engine, peer = make('prompt-lost')
-    entered, release = asyncio.Event(), asyncio.Event()
+async def test_other_work_continues_while_one_prompt_is_unanswered(make):
+    engine, peer = make('prompt-absent')
+    profile = default_profile()
+    profile['limits'] = {**profile['limits'], 'modelConcurrency': 2}
+    lost = asyncio.create_task(start(engine, profile))
+    while not any(patch['state'] == 'outcome_unknown' for patch in peer.patches):
+        await asyncio.sleep(.001)
+    peer.fault = ''
+    assert (await start(engine, profile, job='other'))['text'] == 'transcribed 42'
+    assert not lost.done()
+    assert (await engine.cancel('job'))['settled'] is True
+    with pytest.raises(ServiceError):
+        await lost
+    assert peer.sessions == {}
+    await engine.close()
 
-    async def persist(oid, jid, patch):
-        if patch['state'] == 'outcome_unknown':
-            entered.set()
-            await release.wait()
-        await peer.persist(oid, jid, patch)
 
-    engine.bind(persist)
+async def test_waiting_for_an_answer_does_not_download_the_page_images(make):
+    # The transcript contains the prompt's images, so each read of it can take megabytes.
+    engine, peer = make('hang')
     task = asyncio.create_task(start(engine))
-    await entered.wait()
-    assert not (await engine.ready(default_profile()))['ready']
-    release.set()
+
+    while len([c for c in peer.calls if c[1] == '/api/session/active']) < 5:
+        await asyncio.sleep(.001)
+    assert not any(c[1].endswith('/message') for c in peer.calls)
+    peer.fault = ''
     assert (await task)['text'] == 'transcribed 42'
     await engine.close()
 

@@ -75,6 +75,9 @@ class Peer:
                     self.sessions.pop(body['id'])
                 raise httpx.ReadTimeout('lost create acknowledgement')
             return httpx.Response(200, json={'data': self.sessions[body['id']]})
+        if path == '/api/session/active':
+            return httpx.Response(200, json={'data': {sid: {'type': 'running'} for sid, session in self.sessions.items()
+                if 'input' in session and not any(m['type'] == 'idle' for m in Peer.transcript(self, sid))}})
         if path == '/api/session':
             assert request.url.params.get('parentID')
             children = [{'id': 'ses_unowned'}] if self.fault == 'child' else []
@@ -86,6 +89,8 @@ class Peer:
         if path.endswith('/prompt'):
             assert self.patches[-1]['state'] == 'dispatch_intent'
             assert set(body) == {'id', 'text', 'files', 'metadata'}
+            if self.fault == 'prompt-absent':
+                raise httpx.ReadError('the connection closed before the prompt arrived')
             session['input'] = body
             self.prompted.set()
             if self.fault == 'prompt-lost':
@@ -110,5 +115,8 @@ class Peer:
             if 'input' in session and self.fault not in ('hang', 'idle-only'):
                 assert any('evidence' in patch for patch in self.patches)
             self.sessions.pop(sid)
+            if self.fault == 'delete-lost':
+                self.fault = ''
+                raise httpx.ReadTimeout('lost delete acknowledgement')
             return httpx.Response(204)
         return httpx.Response(200, json={'data': session})

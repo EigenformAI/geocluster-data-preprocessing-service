@@ -124,7 +124,6 @@ async def test_pinned_http_image_admission_owned_cleanup_and_chat_preservation(t
             'metadata': {'requestHash': record['requestHash']}, 'resume': False})
         assert ack['id'] == record['inputId'] and ack['sessionID'] == record['sessionId']
         assert ack['payload']['files'][0]['source'] == {'type': 'inline'}
-        op.acknowledged = True
         await engine._patch(op, state='admitted', admissionAcknowledged=True, dispatchIntent=True)
         assert (await engine._http('GET', op.path + '/inbox'))[0]['id'] == record['inputId']
         assert await engine._cleanup(op)
