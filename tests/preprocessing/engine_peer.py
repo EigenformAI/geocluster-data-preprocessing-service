@@ -75,6 +75,9 @@ class Peer:
                     self.sessions.pop(body['id'])
                 raise httpx.ReadTimeout('lost create acknowledgement')
             return httpx.Response(200, json={'data': self.sessions[body['id']]})
+        if path == '/api/session/active':
+            return httpx.Response(200, json={'data': {sid: {'type': 'running'} for sid, session in self.sessions.items()
+                if 'input' in session and not any(m['type'] == 'idle' for m in Peer.transcript(self, sid))}})
         if path == '/api/session':
             assert request.url.params.get('parentID')
             children = [{'id': 'ses_unowned'}] if self.fault == 'child' else []

@@ -841,6 +841,19 @@ async def test_other_work_continues_while_one_prompt_is_unanswered(make):
     await engine.close()
 
 
+async def test_waiting_for_an_answer_does_not_download_the_page_images(make):
+    # The transcript contains the prompt's images, so each read of it can take megabytes.
+    engine, peer = make('hang')
+    task = asyncio.create_task(start(engine))
+
+    while len([c for c in peer.calls if c[1] == '/api/session/active']) < 5:
+        await asyncio.sleep(.001)
+    assert not any(c[1].endswith('/message') for c in peer.calls)
+    peer.fault = ''
+    assert (await task)['text'] == 'transcribed 42'
+    await engine.close()
+
+
 async def test_operations_up_to_model_concurrency_are_in_flight_at_once(make):
     engine, peer = make()
     admitted, both, release = [], asyncio.Event(), asyncio.Event()

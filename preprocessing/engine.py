@@ -474,6 +474,16 @@ class OpenCodeServerEngine:
         if not isinstance(children, list) or children:
             raise _error('PROVIDER_ISOLATION_FAILED', 'Unexpected child sessions prevent safe recursive cleanup.')
 
+    async def _answer(self, op):
+        # The transcript repeats the prompt's page images, often over a megabyte, and the engine
+        # serializes it on the thread that also streams the answers. Read it only after the turn ends.
+        active = await self._http('GET', '/api/session/active')
+        if not isinstance(active, dict):
+            raise _unknown()
+        if op.record['sessionId'] in active:
+            return None, False, {}
+        return await self._transcript(op)
+
     async def _transcript(self, op):
         response = await self._http('GET', op.path + '/message', params={'limit': 200, 'order': 'asc'}, envelope=False)
         inspection = inspect_transcript(response, op.record, response_bytes=op.response_bytes)
@@ -633,11 +643,11 @@ class OpenCodeServerEngine:
                     check_window()
                     try:
                         async with asyncio.timeout(max(0, deadline - asyncio.get_running_loop().time())):
-                            terminal, complete, evidence = await self._transcript(op)
+                            terminal, complete, evidence = await self._answer(op)
                     except TimeoutError:
                         raise window_error() from None
                 else:
-                    terminal, complete, evidence = await self._transcript(op)
+                    terminal, complete, evidence = await self._answer(op)
                 if complete:
                     await self._patch(op, state='evidence', evidence=evidence)
                     if not await self._cleanup(op):
