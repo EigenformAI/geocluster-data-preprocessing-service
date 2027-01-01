@@ -30,7 +30,6 @@ import httpx
 
 from .contracts import MODEL_IMAGE_BYTES
 from .engine_evidence import (
-    EvidenceError,
     deny_all,
     inspect_transcript,
     operation_marker,
@@ -222,8 +221,6 @@ class _Operation:
     done: asyncio.Event = field(default_factory=asyncio.Event)
     mutated: bool = False
     owned: bool = False
-    acknowledged: bool = False
-    observed: bool = False
     persistence_failed: bool = False
     cleanup_attempted: bool = False
     uncertain: bool = False
@@ -255,7 +252,10 @@ class OpenCodeServerEngine:
         self.descriptor = self._checked_descriptor(descriptor)
         self._inputs = _Inputs(input_roots, self.wire_bytes)
         self._client = client or httpx.AsyncClient(trust_env=False, follow_redirects=False,
-            timeout=self.rpc_seconds, transport=httpx.AsyncHTTPTransport(retries=0, trust_env=False))
+            timeout=self.rpc_seconds, transport=httpx.AsyncHTTPTransport(retries=0, trust_env=False,
+                # One connection per request. The engine closes idle connections, and a
+                # mutation sent on one as it closes is lost and cannot be replayed.
+                limits=httpx.Limits(max_keepalive_connections=0)))
         self._auth = httpx.BasicAuth(self.descriptor.get('username', 'opencode'), self.descriptor['password'])
         self._callback = None
         self._known: dict[str, _Operation] = {}
@@ -479,12 +479,7 @@ class OpenCodeServerEngine:
 
     async def _transcript(self, op):
         response = await self._http('GET', op.path + '/message', params={'limit': 200, 'order': 'asc'}, envelope=False)
-        try:
-            inspection = inspect_transcript(response, op.record, response_bytes=op.response_bytes)
-        except EvidenceError as error:
-            op.observed |= error.observed
-            raise
-        op.observed |= inspection.observed
+        inspection = inspect_transcript(response, op.record, response_bytes=op.response_bytes)
         return inspection.outcome, inspection.complete, inspection.evidence
 
     async def _cleanup(self, op, *, replaced=False):
@@ -498,8 +493,10 @@ class OpenCodeServerEngine:
                 self._version_evidence(await self._http('GET', '/api/info', envelope=False))
                 info = await self._http('GET', op.path, missing=True)
                 if info is None:
-                    if not replaced:
-                        return False  # A late mutation can still create this ID.
+                    # Dispatch follows a readback of the created session, so absence then means
+                    # deletion. Before that readback, a late create can still add this ID.
+                    if not (replaced or op.owned or op.record.get('dispatchIntent')):
+                        return False
                 else:
                     validate_session_ownership(info, op.record)
                     op.owned = True
@@ -507,9 +504,8 @@ class OpenCodeServerEngine:
                     _, _, evidence = await self._transcript(op)
                     if 'evidence' not in op.record:
                         await self._patch(op, state='evidence', evidence=evidence)
-                    dispatched = op.record.get('dispatchIntent', False)
-                    if dispatched and not (op.acknowledged or op.observed or replaced):
-                        return False  # Absent input does not fence a lost prompt request.
+                    # A prompt whose arrival is unconfirmed needs no separate fence: the engine
+                    # rejects it once the session is deleted, and deletion is confirmed below.
                     await self._http('DELETE', op.path + '/inbox/' + op.record['inputId'])
                     await self._http('POST', op.path + '/interrupt', envelope=False)
                     await self._http('POST', '/api/experimental/session/' + op.record['sessionId'] + '/wait')
@@ -626,7 +622,6 @@ class OpenCodeServerEngine:
                 if (not isinstance(ack, dict) or ack.get('id') != record['inputId']
                         or ack.get('sessionID') != record['sessionId'] or ack.get('type') != 'user'):
                     raise _unknown()
-                op.acknowledged = True
                 await self._patch(op, state='admitted', admissionAcknowledged=True)
             except ServiceError as error:
                 op.uncertain = True
@@ -837,7 +832,6 @@ class OpenCodeServerEngine:
                     reasons.append(reason)
                     updates.append(copy.deepcopy(op.record))
                     continue
-                op.acknowledged = record.get('admissionAcknowledged') is True or record.get('state') == 'admitted'
                 try:
                     if record.get('mutationAttempted') is False:
                         if not await self._not_dispatched(op):

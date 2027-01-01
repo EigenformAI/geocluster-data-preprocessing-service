@@ -7,11 +7,10 @@ from .errors import ServiceError
 
 
 class EvidenceError(ServiceError):
-    """Invalid evidence retains any correlated input already observed in its page."""
+    """The transcript does not prove a valid extraction turn."""
 
-    def __init__(self, code, message, *, observed=False, retry='operator-action'):
+    def __init__(self, code, message, *, retry='operator-action'):
         super().__init__(code, message, 503, retry)
-        self.observed = observed
 
 
 @dataclass(frozen=True)
@@ -19,7 +18,6 @@ class TranscriptInspection:
     outcome: str | None
     complete: bool
     evidence: dict
-    observed: bool
 
 
 def operation_marker(record: dict) -> dict:
@@ -66,40 +64,38 @@ def inspect_transcript(page: dict, record: dict, *, response_bytes: int) -> Tran
     if not isinstance(messages, list) or not isinstance(cursor, dict) or len(messages) >= 200:
         raise EvidenceError('OUTPUT_INVALID', 'The one-step extraction transcript exceeds its bounded page.', retry='new-job')
     user_index = None
-    observed = False
     assistants = []
     terminal = None
     terminal_index, assistant_index = -1, -1
     for index, message in enumerate(messages):
         if not isinstance(message, dict):
-            raise EvidenceError('PROVIDER_ISOLATION_FAILED', 'Malformed extraction transcript.', observed=observed)
+            raise EvidenceError('PROVIDER_ISOLATION_FAILED', 'Malformed extraction transcript.')
         kind = message.get('type')
         if kind == 'user':
             if (user_index is not None or message.get('id') != record['inputId']
                     or not isinstance(message.get('metadata'), dict)
                     or message['metadata'].get('requestHash') != record['requestHash']):
-                raise EvidenceError('PROVIDER_ISOLATION_FAILED', 'The transcript contains an unrelated input.', observed=observed)
+                raise EvidenceError('PROVIDER_ISOLATION_FAILED', 'The transcript contains an unrelated input.')
             user_index = index
-            observed = True
         elif kind == 'assistant':
             content = message.get('content')
             if (not isinstance(content, list) or not isinstance(message.get('time'), dict)
                     or any(not isinstance(c, dict) or (c.get('type') == 'text' and not isinstance(c.get('text'), str))
                            for c in content)):
-                raise EvidenceError('PROVIDER_ISOLATION_FAILED', 'Malformed extraction assistant evidence.', observed=observed)
+                raise EvidenceError('PROVIDER_ISOLATION_FAILED', 'Malformed extraction assistant evidence.')
             if user_index is None or message.get('agent') != record['agent'] or not _same_model(message.get('model'), record['model']):
-                raise EvidenceError('PROVIDER_ISOLATION_FAILED', 'An assistant response is not bound to the extraction input.', observed=observed)
+                raise EvidenceError('PROVIDER_ISOLATION_FAILED', 'An assistant response is not bound to the extraction input.')
             if any(c.get('type') == 'tool' for c in message.get('content', [])):
-                raise EvidenceError('PROVIDER_ISOLATION_FAILED', 'Tool execution is forbidden for extraction.', observed=observed)
+                raise EvidenceError('PROVIDER_ISOLATION_FAILED', 'Tool execution is forbidden for extraction.')
             assistants.append(message)
             assistant_index = index
         elif kind == 'idle' and user_index is not None:
             terminal = message.get('outcome')
             terminal_index = index
         elif kind not in ('agent-switched', 'model-switched', 'location-switched', 'idle'):
-            raise EvidenceError('PROVIDER_ISOLATION_FAILED', 'Unexpected activity in the extraction transcript.', observed=observed)
+            raise EvidenceError('PROVIDER_ISOLATION_FAILED', 'Unexpected activity in the extraction transcript.')
     if sum(len(c['text'].encode()) for a in assistants for c in a['content'] if c.get('type') == 'text') > response_bytes:
-        raise EvidenceError('OUTPUT_INVALID', 'The extraction output exceeds its byte limit.', observed=observed, retry='new-job')
+        raise EvidenceError('OUTPUT_INVALID', 'The extraction output exceeds its byte limit.', retry='new-job')
     # Text parts within one answer are a single response. Separate assistant
     # messages are never spliced into an apparently valid task answer.
     text = ''.join(c['text'] for c in assistants[0]['content'] if c.get('type') == 'text') if len(assistants) == 1 else ''
@@ -113,4 +109,4 @@ def inspect_transcript(page: dict, record: dict, *, response_bytes: int) -> Tran
                              and not any(c.get('type') == 'refusal' for c in a['content']) for a in assistants))
     if terminal == 'succeeded' and assistants and terminal_index > assistant_index and not complete:
         evidence['invalidReason'] = 'Expected one completed, non-refused assistant answer with stop finish.'
-    return TranscriptInspection(terminal, complete, evidence, observed)
+    return TranscriptInspection(terminal, complete, evidence)
