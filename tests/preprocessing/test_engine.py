@@ -253,15 +253,29 @@ async def test_version_change_after_prompt_blocks_normal_cleanup_mutations(make)
         await engine.close()
 
 
-async def test_lost_create_absence_retains_binding_and_blocks_next(make):
+async def test_session_create_that_times_out_does_not_block_later_work(make):
     engine, peer = make('create-absent')
     with pytest.raises(ServiceError) as error:
         await start(engine)
-    assert error.value.settlement['settled'] is False
-    with pytest.raises(ServiceError):
-        await start(engine, job='next')
+    # A late create can still add the empty session, so it is not reported as closed.
+    settlement = error.value.settlement
+    assert (settlement['settled'], settlement['sessionClosed']) == (True, False)
+    assert settlement['remoteOutcome'] == 'not-dispatched'
     assert len([c for c in peer.calls if c[:2] == ('POST', '/api/session')]) == 1
-    assert (await engine.cancel('job'))['settled'] is False
+    assert not peer.prompted.is_set()
+    peer.fault = ''
+    assert (await start(engine, job='next'))['text'] == 'transcribed 42'
+    await engine.close()
+
+
+async def test_recovery_settles_a_session_create_that_timed_out(make):
+    engine, peer = make()
+    record = {**pending_record(engine), 'dispatchIntent': False}
+    report = await engine.recover([record])
+    assert report['settled'] is True
+    assert report['operations'][0]['settlement']['remoteOutcome'] == 'not-dispatched'
+    assert not any(c[0] != 'GET' for c in peer.calls)
+    assert (await engine.ready(default_profile()))['ready']
     await engine.close()
 
 
@@ -419,22 +433,17 @@ async def test_image_hash_and_size_verified_before_network(make, tmp_path):
 
 
 async def test_recovery_requires_fencing_and_never_replays(make):
-    engine, peer = make('create-absent')
-    with pytest.raises(ServiceError):
-        await start(engine)
-    record = peer.records['op-job']
+    engine, peer = make()
+    record = {**pending_record(engine), 'generation': 'not-fenced'}
     report = await engine.recover([record])
     assert report['settled'] is False and 'fenc' in report['reason'].lower()
-    assert len([c for c in peer.calls if c[0] == 'POST']) == 1
+    assert not any(c[0] != 'GET' for c in peer.calls)
     await engine.close()
 
 
 async def test_replaced_engine_requires_confirmed_death_and_exclusion(make):
-    engine, peer = make('create-absent')
-    with pytest.raises(ServiceError):
-        await start(engine)
-    record = peer.records['op-job']
-    record['engineInstanceId'] = 'engine-old'
+    engine, peer = make()
+    record = {**pending_record(engine), 'engineInstanceId': 'engine-old'}
     assert not (await engine.recover([record]))['settled']
     engine.descriptor['recovery']['deadEngineInstances'].append('engine-old')
     report = await engine.recover([record])
@@ -792,13 +801,14 @@ async def test_pre_mutation_persistence_failure_retains_durable_no_mutation_proo
 
 async def test_cancel_aggregates_all_owned_settlements_for_job(make):
     engine, peer = make()
-    first = _Operation(pending_record(engine, 'op-unknown', 'ses_absent'))
+    first = _Operation(pending_record(engine, 'op-unknown', 'ses_foreign'))
     second = _Operation(pending_record(engine, 'op-complete', 'ses_complete'))
     for op in (first, second):
         op.record['dispatchIntent'] = False
     peer.sessions['ses_complete'] = {'id': 'ses_complete', 'agent': 'preprocessing', 'model': MODEL,
         'location': second.record['location'], 'metadata': {'preprocessing': operation_marker(second.record)},
         'permissions': DENY}
+    peer.sessions['ses_foreign'] = {**peer.sessions['ses_complete'], 'id': 'ses_foreign'}
     engine._known = {first.record['id']: first, second.record['id']: second}
     result = await engine.cancel('job')
     assert result['settled'] is False

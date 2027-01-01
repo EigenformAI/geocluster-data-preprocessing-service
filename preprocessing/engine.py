@@ -491,10 +491,11 @@ class OpenCodeServerEngine:
                 info = await self._http('GET', op.path, missing=True)
                 if info is None:
                     # Dispatch follows a readback of the created session, so absence then means
-                    # deletion. Before that readback, a late create can still add this ID.
-                    if not (replaced or op.owned or op.record.get('dispatchIntent')):
-                        return False
+                    # deletion. Before that readback, a late create can still add this ID. That
+                    # session never gets a prompt, so nothing runs in it and no work must wait.
+                    closed = bool(replaced or op.owned or op.record.get('dispatchIntent'))
                 else:
+                    closed = True
                     validate_session_ownership(info, op.record)
                     op.owned = True
                     await self._children(op)
@@ -520,7 +521,7 @@ class OpenCodeServerEngine:
                     if await self._http('GET', op.path, missing=True) is not None:
                         return False
                 await self._patch(op, state='settled', settlement={
-                    'settled': True, 'sessionClosed': True, 'sessionId': op.record['sessionId'],
+                    'settled': True, 'sessionClosed': closed, 'sessionId': op.record['sessionId'],
                     'remoteOutcome': 'unknown' if replaced or op.record.get('dispatchIntent') else 'not-dispatched'})
                 self._known.pop(op.record['id'], None)
                 return True
@@ -668,7 +669,7 @@ class OpenCodeServerEngine:
             if op.mutated and not op.persistence_failed:
                 with contextlib.suppress(ServiceError):
                     await self._patch(op, state='outcome_unknown', errorCode=error.code)
-                if op.owned and op.record['id'] in self._known and not op.cleanup_attempted:
+                if op.record['id'] in self._known and not op.cleanup_attempted:
                     await self._cleanup(op)
             error.session_id = record['sessionId'] if op.mutated else None
             error.settlement = op.settlement()
