@@ -125,20 +125,39 @@ def test_comparison_rejects_swapped_borrowed_and_missing_values(wrong):
     assert not compare_candidates(native, visual(wrong))["agreed"]
 
 
-@pytest.mark.parametrize("left,right", [("1 234", "1234"), ("26,3", "26.3"), ("H001", "H1"),
-                                         ("-2", "2"), ("2 mg", "2"), ("²\nkg", "² kg"),
-                                         ("12\nkg", "12 kg"), ("North Pit", "NorthPit"), ("North", "north")])
-def test_comparison_preserves_numeric_lexemes_punctuation_case_and_internal_whitespace(left, right):
-    assert not compare_candidates(visual([[left]], id="a"), visual([[right]], id="b"))["agreed"]
+@pytest.mark.parametrize("left,right", [
+    ("1 234", "1234"), ("12 5", "125"), ("1\n234", "1 234"), ("26,3", "26.3"), ("26 .3", "26.3"), ("26. 3", "26.3"),
+    ("-2", "2"), ("- 2", "-2"), ("-\n2", "- 2"), ("5 -2", "5-2"), ("10 ²", "10²"), ("1 1/2", "11/2"), ("1 ½", "1½"),
+    ("1 / 2", "1/2"), ("45$ 50", "45 $50"), ("1 E5", "1E5"), ("1 e-5", "1e-5"), ("5 e+5", "5e+5"),
+    ("H001", "H1"), ("H 001", "H001"), ("7 H001", "7H001"), ("MW-12 A", "MW-12A"), ("10 m2", "10m 2"),
+    ("2 mg", "2"), ("2 mg", "2 kg"), ("$45 /mo", "$45 /yr"), ("$45", "€45"), ("< 5 mg", "5 mg"),
+    ("North Pit", "NorthPit"), ("North", "north"), ("Gold 5", "Gold5")])
+def test_comparison_preserves_values_units_identifiers_case_and_word_breaks(left, right):
+    for a, b in ((left, right), (right, left)):
+        assert not compare_candidates(visual([[a]], id="a"), visual([[b]], id="b"))["agreed"]
+
+
+@pytest.mark.parametrize("left,right", [
+    ("$45 /mo", "$45/mo"), ("$45\n/mo", "$45/mo"), ("$45 / mo", "$45/mo"), ("$ 45", "$45"), ("45 €", "45€"),
+    ("2 mg", "2mg"), ("45 %", "45%"), ("1,234.50 g / t", "1,234.50 g/t"), ("10 m²", "10m²"), ("20 °C", "20°C"),
+    ("12\nkg", "12 kg"), ("²\nkg", "² kg"), ("Up to 5\nusers", "Up to 5 users"), ("Level\n5", "Level 5"),
+    ("1\u00a0234", "1 234"), ("Jan 5,\n2026", "Jan 5, 2026"),
+    ("\u22122.5", "-2.5"), ("5\u201310", "5-10"), ("\u2014", "-"), ("Driller\u2019s log", "Driller's log")])
+def test_comparison_accepts_the_same_reading_spaced_or_typeset_differently(left, right):
+    a, b = visual([[left]], id="a"), visual([[right]], id="b")
+    result = compare_candidates(a, b)
+    assert result["agreed"]
+    assert result["normalizations"] == [{"row": 1, "column": 1, "left": left, "right": right}]
+    assert (a["rows"], b["rows"]) == ([[left]], [[right]])
 
 
 def test_comparison_records_allowed_whitespace_without_rewriting_values():
-    a, b = visual([[" North\nPit ", " 001 "]], id="a"), visual([["North Pit", "001"]], id="b")
+    a, b = visual([[" North\nPit ", " 001 ", "5 mg"]], id="a"), visual([["North Pit", "001", "5 mg"]], id="b")
     result = compare_candidates(a, b)
     assert result["agreed"]
     assert result["basis"] == "ordered-grid"
-    assert result["normalizations"]
-    assert a["rows"] == [[" North\nPit ", " 001 "]]
+    assert [n["column"] for n in result["normalizations"]] == [1, 2]
+    assert a["rows"] == [[" North\nPit ", " 001 ", "5 mg"]]
 
 
 def test_missing_empty_and_unreadable_cells_are_distinct_and_never_confirmed():

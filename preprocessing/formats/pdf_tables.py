@@ -817,9 +817,33 @@ def recover_geometry(candidate: dict, words=None, id: str | None = None, *,
     return result
 
 
-def _normalize(text, numeric):
-    trimmed = text.strip()
-    return trimmed if numeric else " ".join(trimmed.split())
+# Glyph variants only: U+2010..2015 and U+2212 dashes, and curly quotes.
+_TYPOGRAPHY = str.maketrans("\u2018\u2019\u201c\u201d\u2010\u2011\u2012\u2013\u2014\u2015\u2212", "''\"\"-------")
+_CURRENCY = "[$€£¥₹]"
+_CURRENCY_GAP = re.compile(rf"(?<!\d)({_CURRENCY})\s+(?=\d)")
+# A standalone number, not the tail of an identifier, then a whole unit or word.
+# "7 H001", "MW-12 A" and "1 E5" keep their spaces: without them they name something else.
+_UNIT_GAP = re.compile(r"(?<![\w.,-])([-+]?\d[\d.,]*)\s+"
+                       rf"(?=[%‰°]|{_CURRENCY}(?!\s*\d)|[A-Za-zµμΩ]+[²³]?(?![\w+-]))")
+_PER_GAP = re.compile(r"(?<!\s)\s*/\s*(?=[A-Za-zµμΩ])")
+
+
+def _gap(match):
+    """Keep a line break apart from a space only where it can separate two stacked values."""
+    left, right = match.string[match.start() - 1], match.string[match.end()]
+    stacked = (left.isnumeric() or left in "+-") and (right.isnumeric() or right in "+-.,")
+    return "\n" if stacked and re.search(r"[\r\n]", match[0]) else " "
+
+
+def _comparable(text):
+    """Spell one cell so that equal strings are the same reading, for comparison only.
+
+    Spacing beside a unit, currency symbol or "per" slash, line wrapping and
+    dash or quote glyphs are layout. Spaces within or between numbers, within
+    identifiers and between words are content, as are case and punctuation.
+    """
+    text = _CURRENCY_GAP.sub(r"\1", text.translate(_TYPOGRAPHY).strip())
+    return re.sub(r"\s+", _gap, _PER_GAP.sub("/", _UNIT_GAP.sub(r"\1", text)))
 
 
 def _intervals_equal(a, b, tolerance):
@@ -862,8 +886,8 @@ def compare_candidates(a: dict, b: dict, *, geometry_tolerance: float = 2) -> di
     ``basis`` is positioned-grid when both reads have row bands, ordered-grid
     otherwise. Ink must fit unambiguously inside the corresponding visual cell.
     Inferred columns use assigned word extents, not invented grid lines.
-    Unicode numeric characters permit outer trim only. Prose permits whitespace
-    normalization after structural correspondence. ``normalizations`` records it.
+    Cell text may differ in layout-only spelling once structure corresponds.
+    ``normalizations`` records both original spellings of every such cell.
     ``nativeBacking`` records per-cell word IDs and occurrence counts, not
     page-wide numeric presence. Agreement is consistency, not source truth.
     """
@@ -915,19 +939,16 @@ def compare_candidates(a: dict, b: dict, *, geometry_tolerance: float = 2) -> di
             if cell["wordIds"]:
                 backing.append({"candidateId": candidate["id"], "row": cell["row"], "column": cell["column"],
                                 "wordIds": list(cell["wordIds"]), "occurrenceCount": len(cell["wordIds"])})
-    # Prose normalization is permitted only inside already corresponding grids.
+    # Spelling is compared only inside already corresponding grids.
     if structure_agrees:
         for (r, c), ca in a_cells.items():
-            cb = b_cells[(r, c)]
-            if ca["text"] is None or cb["text"] is None:
+            left, right = ca["text"], b_cells[(r, c)]["text"]
+            if left is None or right is None or left == right:
                 continue
-            numeric = any(char.isnumeric() for char in ca["text"] + cb["text"])
-            na, nb = _normalize(ca["text"], numeric), _normalize(cb["text"], numeric)
-            if na != nb:
-                differ("cell-text", row=r, column=c, left=ca["text"], right=cb["text"])
-            if na != ca["text"] or nb != cb["text"]:
-                normalizations.append({"row": r, "column": c, "rule": "outer-trim" if numeric else "prose-whitespace",
-                                       "left": na, "right": nb})
+            if _comparable(left) == _comparable(right):
+                normalizations.append({"row": r, "column": c, "left": left, "right": right})
+            else:
+                differ("cell-text", row=r, column=c, left=left, right=right)
     return {"agreed": not differences, "basis": "positioned-grid" if a["rowBands"] and b["rowBands"] else "ordered-grid",
             "structureAgrees": structure_agrees, "differences": differences, "normalizations": normalizations,
             "nativeBacking": backing}
