@@ -148,7 +148,7 @@ def test_page_image_alone_does_not_replace_figure_read(tmp_path, page):
     assert result['outcome'] == ('partial' if page == 'bad response' else 'succeeded')
 
 
-@pytest.mark.parametrize('right', [111, 123])
+@pytest.mark.parametrize('right', [111, 123, 156])
 def test_estimated_edge_in_value_keeps_last_digit_and_excludes_annotation(tmp_path, right):
     table = TABLE | {'bounds': [50, 200, right * 5, 600]}
     reader = Reader(json.dumps({'text': TEXT, 'tables': [table]}))
@@ -164,6 +164,14 @@ def test_estimated_edge_in_value_keeps_last_digit_and_excludes_annotation(tmp_pa
     assert reader.calls.count('table-confirmation') == 1
 
 
+def test_scan_does_not_expand_into_an_adjacent_table(tmp_path):
+    tables = [TABLE | {'bounds': box} for box in ([50, 200, 795, 600], [800, 200, 975, 600])]
+    reader = Reader(json.dumps({'text': TEXT, 'tables': tables}))
+    result = publish(tmp_path, reader, map_position='annotation')
+    assert [t['confirmation']['state'] for t in result['tables']] == ['unresolved', 'unresolved']
+    assert 'table-confirmation' not in reader.calls
+
+
 def test_no_clear_edge_keeps_page_read_unconfirmed(tmp_path):
     table = TABLE | {'bounds': [50, 200, 555, 600]}
     reader = Reader(json.dumps({'text': TEXT, 'tables': [table]}))
@@ -172,13 +180,14 @@ def test_no_clear_edge_keeps_page_read_unconfirmed(tmp_path):
     assert 'table-confirmation' not in reader.calls
 
 
-@pytest.mark.parametrize('refine', [False, True])
-def test_repeated_crop_cannot_replace_a_conflicting_page_value(tmp_path, refine):
+@pytest.mark.parametrize('scout', [None, {'bounds': [50, 200, 750, 600]},
+                                    {'bounds': TABLE['bounds'], 'orientation': 90}])
+def test_repeated_crop_cannot_replace_a_conflicting_page_value(tmp_path, scout):
     class Conflict(Reader):
         def model(self, operation, refs):
             if operation['kind'] == 'table-scout':
                 self.calls.append(operation['kind'])
-                return {'text': json.dumps({'tables': [{'bounds': [50, 200, 920, 600]}]})}
+                return {'text': json.dumps({'tables': [scout]})}
             if operation['kind'] in ('table-extraction', 'table-confirmation', 'table-reread'):
                 self.calls.append(operation['kind'])
                 return {'text': json.dumps({'tablePresent': True, 'rows': [['Code', 'Value'], ['001', '1.230']]})}
@@ -186,7 +195,7 @@ def test_repeated_crop_cannot_replace_a_conflicting_page_value(tmp_path, refine)
 
     reader = Conflict()
     profile = default_profile()
-    if refine:
+    if scout:
         profile['options']['tableRecovery']['forcePages'] = [1]
     result = publish(tmp_path, reader, profile=profile)
     table, = result['tables']
@@ -195,7 +204,7 @@ def test_repeated_crop_cannot_replace_a_conflicting_page_value(tmp_path, refine)
     assert 'figure-ocr' in reader.calls and 'figure-description' in reader.calls
     assert result['outcome'] == 'partial'
     rows = (tmp_path / 'out' / table['typedPath']).read_text().splitlines()
-    assert json.loads(rows[1])['cells'][1]['value'] == '1.2300'
+    assert [[cell['value'] for cell in json.loads(row)['cells']] for row in rows] == PDF_ROWS[1]
 
 
 def test_textless_page_still_publishes_the_detected_figure_without_descriptions(tmp_path):

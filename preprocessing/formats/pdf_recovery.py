@@ -835,24 +835,22 @@ class PDFRecovery:
                         box = [box[0], max(box[1], first["bounds"][1] - 1), box[2], box[3]]
                     for proposal in proposals:
                         candidates.append(self.alignment_candidate(proposal, self.base_words, region=box))
-            if not candidates and len(regions) == 1 and len(unlocated) == 1:
-                candidate = copy.deepcopy(unlocated[0])
-                candidate.update(id=self.next_id(), bounds=box, parentId=unlocated[0]["id"])
+            # Keep the page reading through a change in estimated bounds,
+            # even if native discovery also proposed a grid. A reading split
+            # across several regions cannot be assigned to any one of them.
+            parents = [c for c in related if c["method"] == "model-transcription" and not any(
+                r is not region and _intersection(_box(c["bounds"]), r["box"]) for r in regions)]
+            if len(regions) == 1 and len(unlocated) == 1:
+                parents.extend(unlocated)
+            if not candidates and not parents:
+                parents = [c for c in related if c["method"] != "model-transcription"
+                           and all(abs(a - b) <= 2 for a, b in zip(_box(c["bounds"]), box))]
+            for parent in parents:
+                candidate = copy.deepcopy(parent)
+                candidate.update(id=self.next_id(), parentId=parent["id"])
+                if parent["method"] == "model-transcription":
+                    candidate["bounds"] = box
                 candidates.append(candidate)
-            if not candidates:
-                # A refined estimate for the same scan must retain the page
-                # reading. Never copy a merged reading into separate tables.
-                for parent in related:
-                    parent_box = _box(parent["bounds"])
-                    if parent["method"] == "model-transcription":
-                        if not _same_occurrence(parent_box, box) or any(
-                                r is not region and _intersection(parent_box, r["box"]) for r in regions):
-                            continue
-                    elif any(abs(a - b) > 2 for a, b in zip(parent_box, box)):
-                        continue
-                    candidate = copy.deepcopy(parent)
-                    candidate.update(id=self.next_id(), parentId=parent["id"])
-                    candidates.append(candidate)
             if not candidates:
                 candidate = candidate_from_rows(self.next_id(), self.page, box, [], "scout")
                 candidate["weakProposal"] = True
@@ -1035,7 +1033,7 @@ class PDFRecovery:
             if baseline.get("weakProposal") and baseline["method"] == "text-alignment":
                 recovered["state"] = "unresolved"
                 recovered["triggers"].append("low-evidence-alignment-proposal")
-            if geometry_frame["orientation"] and baseline["rowCount"]:
+            if geometry_frame["orientation"] and baseline["rowCount"] and baseline["method"] != "model-transcription":
                 if recovered["candidate"]["id"] == baseline["id"]:
                     recovered["candidate"].update(id=self.next_id(), parentId=baseline["id"], method="orientation-native")
                 if recovered["state"] == "unchanged":
@@ -1136,7 +1134,8 @@ class PDFRecovery:
                 if cell["bbox"] is not None:
                     cell["bbox"] = _map_box(forward, cell["bbox"])
             orientation = item["orientation"]
-            if orientation and view["rowCount"]:
+            # Page transcription already lists cells in reading order.
+            if orientation and view["rowCount"] and view["method"] != "model-transcription":
                 nr, nc = view["rowCount"], view["columnCount"]
                 cells = []
                 for cell in view["cells"]:
@@ -1227,7 +1226,11 @@ class PDFRecovery:
         width, height = item["pageSize"]
         if any(c["method"] in {"model-transcription", "scout"} for c in item["candidates"]):
             physical_frame = self.renderer.table_frame(item["page"] - 1, box, item["pageSize"], margin, item["mediaBox"])
-            if physical_frame is None:
+            if physical_frame is None or any(
+                    c["id"] not in item["unit"]["proposalIds"] and not c.get("superseded")
+                    and c["method"] not in {"visual", "tile-aggregation", "geometry", "orientation-native"}
+                    and c["bounds"] and _intersection(physical_frame, _box(c["bounds"]))
+                    for c in self.candidates):
                 return None
         else:
             physical_frame = [max(0, box[0] - margin), max(0, box[1] - margin),
