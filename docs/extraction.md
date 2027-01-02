@@ -37,6 +37,28 @@ independent agreeing reads under the existing comparison rules. Source headers
 remain rows. A source header plus three data rows has four logical rows and
 `header: "not-inferred"`.
 
+## Table confirmation
+
+A table is `agreed` when two independent reads have the same rows, columns, spans,
+and cell text. A table without agreement is `unresolved`, and makes the document
+`partial`. These differences in cell text are layout, and do not prevent agreement:
+
+| Difference | Same reading |
+| --- | --- |
+| Space or line break before a unit, or around a "per" slash | `$45 /mo`, `$45/mo`; `2 mg`, `2mg` |
+| Space after a currency symbol | `$ 45`, `$45` |
+| Line wrapping, and the kind or number of spaces | `Up to 5⏎users`, `Up to 5 users` |
+| Dash and quote glyphs | `−2.5`, `-2.5`; `5–10`, `5-10` |
+
+Everything else is a disagreement, including spaces that can change a value, an
+identifier, or a word: `12 5` and `125`, `1 / 2` and `1/2`, `7 H001` and `7H001`,
+`MW-12 A` and `MW-12A`, `North Pit` and `NorthPit`. A line break between two numbers
+differs from a space, because it can separate two stacked values.
+
+Comparison never rewrites a value. The exported table keeps the selected read's
+spelling. In the file at `evidencePaths.decisions`, each comparison lists accepted
+spelling differences under `normalizations` and the others under `differences`.
+
 ## Partial documents
 
 One page or table that cannot be read does not discard the rest of the document.

@@ -14,7 +14,7 @@ from preprocessing.results import validate_table_evidence
 ROWS = [["Code", "Value"], ["001", "1.2300"]]
 
 
-def pdf_source(tmp_path, pages=1, image=False):
+def pdf_source(tmp_path, pages=1, image=False, rows=ROWS):
     from reportlab.pdfgen import canvas
     path = tmp_path / "source.pdf"
     pdf = canvas.Canvas(str(path), pagesize=(300, 400))
@@ -31,7 +31,7 @@ def pdf_source(tmp_path, pages=1, image=False):
                 pdf.line(x, 250, x, 330)
             for y in (250, 290, 330):
                 pdf.line(20, y, 220, y)
-            for r, row in enumerate(ROWS):
+            for r, row in enumerate(rows):
                 for c, value in enumerate(row):
                     pdf.drawString(25 + 100 * c, 305 - 40 * r, value)
         pdf.showPage()
@@ -87,6 +87,22 @@ def test_default_native_confirmation_is_independent_and_retains_evidence(tmp_pat
     words = json.loads((output / "text/page_0001.json").read_text())["words"]
     assert len({word["id"] for word in words}) == len(words)
     assert any(p["kind"] == "work-plan" for p in result["products"])
+    from preprocessing.indexes import build_indexes
+    from preprocessing.results import make_manifest
+    profile = default_profile()
+    build_indexes(result, output, profile["limits"])
+    manifest = make_manifest({"id": "job_fixture", "profile": profile, "source": {"filename": "source.pdf"}}, result, output)
+    assert manifest["outcome"] == "succeeded"
+
+
+def test_spacing_around_a_unit_does_not_make_the_document_partial(tmp_path):
+    native, read = ([["Plan", "Price"], ["Explore", price]] for price in ("$45 /mo", "$45/mo"))
+    context, output = Context([visual(read)]), tmp_path / "products"
+    result = extract(pdf_source(tmp_path, rows=native), output, context)
+    table = result["tables"][0]
+    assert len(context.calls) == 1
+    assert table["confirmation"] == {"state": "agreed", "basis": "native-vision"}
+    assert "$45 /mo" in (output / table["csvPath"]).read_text()
     from preprocessing.indexes import build_indexes
     from preprocessing.results import make_manifest
     profile = default_profile()
