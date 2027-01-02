@@ -34,6 +34,8 @@ class Store:
             CREATE TABLE IF NOT EXISTS jobs(
                 seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE NOT NULL,
                 submission_key TEXT UNIQUE NOT NULL, request TEXT NOT NULL, body TEXT NOT NULL);
+            -- Each state is already ordered by seq (the rowid) for FIFO reads.
+            CREATE INDEX IF NOT EXISTS jobs_state ON jobs(json_extract(body, '$.state'));
             CREATE TABLE IF NOT EXISTS operations(
                 id TEXT PRIMARY KEY, job_id TEXT NOT NULL, body TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS cancelled_submissions(
