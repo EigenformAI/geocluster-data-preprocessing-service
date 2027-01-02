@@ -33,6 +33,8 @@ def scan(path, *, inset=0, overlay=None, tiled=False, map_position=None):
         for i, row in enumerate(PDF_ROWS[1]):
             for j, cell in enumerate(row):
                 draw.text((15 + j * 85, 60 + i * 40), cell, fill='black')
+        if map_position == 'shaded':
+            draw.rectangle((104, 115, 170, 125), fill='black')
         if map_position == 'below':
             draw.polygon([(25, 150), (150, 180), (120, 220)], fill='#bca')
             draw.text((30, 152), 'Fault', fill='black')
@@ -146,20 +148,63 @@ def test_page_image_alone_does_not_replace_figure_read(tmp_path, page):
     assert result['outcome'] == ('partial' if page == 'bad response' else 'succeeded')
 
 
-def test_conflicting_independent_table_read_keeps_figure_read(tmp_path):
+@pytest.mark.parametrize('right', [111, 123, 156])
+def test_estimated_edge_in_value_keeps_last_digit_and_excludes_annotation(tmp_path, right):
+    table = TABLE | {'bounds': [50, 200, right * 5, 600]}
+    reader = Reader(json.dumps({'text': TEXT, 'tables': [table]}))
+    result = publish(tmp_path, reader, map_position='annotation')
+    crop, = [p for p in result['products'] if p['kind'] == 'table-image']
+    # The last zero ends at x=131 points. A separate annotation starts at 160.
+    left, _, end, _ = crop['render']['bbox']
+    assert 132 < end < 160
+    with Image.open(tmp_path / 'out' / crop['path']) as image:
+        last = round((126 - left) * crop['render']['pixelsPerPoint'])
+        assert image.crop((last, 0, image.width, image.height)).getextrema()[0][0] < 100
+        assert image.crop((image.width - 3, 0, image.width, image.height)).getextrema()[0][0] == 255
+    assert reader.calls.count('table-confirmation') == 1
+
+
+def test_scan_does_not_expand_into_an_adjacent_table(tmp_path):
+    tables = [TABLE | {'bounds': box} for box in ([50, 200, 795, 600], [800, 200, 975, 600])]
+    reader = Reader(json.dumps({'text': TEXT, 'tables': tables}))
+    result = publish(tmp_path, reader, map_position='annotation')
+    assert [t['confirmation']['state'] for t in result['tables']] == ['unresolved', 'unresolved']
+    assert 'table-confirmation' not in reader.calls
+
+
+def test_no_clear_edge_keeps_page_read_unconfirmed(tmp_path):
+    table = TABLE | {'bounds': [50, 200, 555, 600]}
+    reader = Reader(json.dumps({'text': TEXT, 'tables': [table]}))
+    result = publish(tmp_path, reader, map_position='shaded')
+    assert result['tables'][0]['confirmation']['state'] == 'unresolved'
+    assert 'table-confirmation' not in reader.calls
+
+
+@pytest.mark.parametrize('scout', [None, {'bounds': [50, 200, 750, 600]},
+                                    {'bounds': TABLE['bounds'], 'orientation': 90}])
+def test_repeated_crop_cannot_replace_a_conflicting_page_value(tmp_path, scout):
     class Conflict(Reader):
         def model(self, operation, refs):
-            result = super().model(operation, refs)
-            if operation['kind'] == 'table-confirmation':
-                result['text'] = result['text'].replace('1.2300', '9.2300')
-            return result
+            if operation['kind'] == 'table-scout':
+                self.calls.append(operation['kind'])
+                return {'text': json.dumps({'tables': [scout]})}
+            if operation['kind'] in ('table-extraction', 'table-confirmation', 'table-reread'):
+                self.calls.append(operation['kind'])
+                return {'text': json.dumps({'tablePresent': True, 'rows': [['Code', 'Value'], ['001', '1.230']]})}
+            return super().model(operation, refs)
 
-    profile = default_profile()
-    profile['options']['tableRecovery']['maxAdditionalPasses'] = 0
     reader = Conflict()
+    profile = default_profile()
+    if scout:
+        profile['options']['tableRecovery']['forcePages'] = [1]
     result = publish(tmp_path, reader, profile=profile)
-    assert result['tables'][0]['confirmation']['state'] == 'unresolved'
-    assert reader.calls[-2:] == ['figure-ocr', 'figure-description']
+    table, = result['tables']
+    assert table['confirmation'] == {'state': 'unresolved', 'basis': None}
+    assert reader.calls.count('table-confirmation') == reader.calls.count('table-reread') == 1
+    assert 'figure-ocr' in reader.calls and 'figure-description' in reader.calls
+    assert result['outcome'] == 'partial'
+    rows = (tmp_path / 'out' / table['typedPath']).read_text().splitlines()
+    assert [[cell['value'] for cell in json.loads(row)['cells']] for row in rows] == PDF_ROWS[1]
 
 
 def test_textless_page_still_publishes_the_detected_figure_without_descriptions(tmp_path):

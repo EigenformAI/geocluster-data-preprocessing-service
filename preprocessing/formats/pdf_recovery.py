@@ -835,18 +835,22 @@ class PDFRecovery:
                         box = [box[0], max(box[1], first["bounds"][1] - 1), box[2], box[3]]
                     for proposal in proposals:
                         candidates.append(self.alignment_candidate(proposal, self.base_words, region=box))
-            if not candidates and len(regions) == 1 and len(unlocated) == 1:
-                candidate = copy.deepcopy(unlocated[0])
-                candidate.update(id=self.next_id(), bounds=box, parentId=unlocated[0]["id"])
+            # Keep the page reading through a change in estimated bounds,
+            # even if native discovery also proposed a grid. A reading split
+            # across several regions cannot be assigned to any one of them.
+            parents = [c for c in related if c["method"] == "model-transcription" and not any(
+                r is not region and _intersection(_box(c["bounds"]), r["box"]) for r in regions)]
+            if len(regions) == 1 and len(unlocated) == 1:
+                parents.extend(unlocated)
+            if not candidates and not parents:
+                parents = [c for c in related if c["method"] != "model-transcription"
+                           and all(abs(a - b) <= 2 for a, b in zip(_box(c["bounds"]), box))]
+            for parent in parents:
+                candidate = copy.deepcopy(parent)
+                candidate.update(id=self.next_id(), parentId=parent["id"])
+                if parent["method"] == "model-transcription":
+                    candidate["bounds"] = box
                 candidates.append(candidate)
-            if not candidates:
-                # Reuse an exactly located native/OCR proposal only as a baseline;
-                # a merged proposal cannot be copied into each child table.
-                exact = [c for c in related if all(abs(a - b) <= 2 for a, b in zip(_box(c["bounds"]), box))]
-                for parent in exact:
-                    candidate = copy.deepcopy(parent)
-                    candidate.update(id=self.next_id(), parentId=parent["id"])
-                    candidates.append(candidate)
             if not candidates:
                 candidate = candidate_from_rows(self.next_id(), self.page, box, [], "scout")
                 candidate["weakProposal"] = True
@@ -1029,7 +1033,7 @@ class PDFRecovery:
             if baseline.get("weakProposal") and baseline["method"] == "text-alignment":
                 recovered["state"] = "unresolved"
                 recovered["triggers"].append("low-evidence-alignment-proposal")
-            if geometry_frame["orientation"] and baseline["rowCount"]:
+            if geometry_frame["orientation"] and baseline["rowCount"] and baseline["method"] != "model-transcription":
                 if recovered["candidate"]["id"] == baseline["id"]:
                     recovered["candidate"].update(id=self.next_id(), parentId=baseline["id"], method="orientation-native")
                 if recovered["state"] == "unchanged":
@@ -1130,7 +1134,8 @@ class PDFRecovery:
                 if cell["bbox"] is not None:
                     cell["bbox"] = _map_box(forward, cell["bbox"])
             orientation = item["orientation"]
-            if orientation and view["rowCount"]:
+            # Page transcription already lists cells in reading order.
+            if orientation and view["rowCount"] and view["method"] != "model-transcription":
                 nr, nc = view["rowCount"], view["columnCount"]
                 cells = []
                 for cell in view["cells"]:
@@ -1219,7 +1224,17 @@ class PDFRecovery:
             box = _union([box] + [_box(c["bounds"]) for c in item["candidates"] if c["bounds"] is not None])
         margin = 3 if pass_id != "extraction" else 5
         width, height = item["pageSize"]
-        physical_frame = [max(0, box[0] - margin), max(0, box[1] - margin), min(width, box[2] + margin), min(height, box[3] + margin)]
+        if any(c["method"] in {"model-transcription", "scout"} for c in item["candidates"]):
+            physical_frame = self.renderer.table_frame(item["page"] - 1, box, item["pageSize"], margin, item["mediaBox"])
+            if physical_frame is None or any(
+                    c["id"] not in item["unit"]["proposalIds"] and not c.get("superseded")
+                    and c["method"] not in {"visual", "tile-aggregation", "geometry", "orientation-native"}
+                    and c["bounds"] and _intersection(physical_frame, _box(c["bounds"]))
+                    for c in self.candidates):
+                return None
+        else:
+            physical_frame = [max(0, box[0] - margin), max(0, box[1] - margin),
+                              min(width, box[2] + margin), min(height, box[3] + margin)]
         forward, inverse = _upright_transforms(item["pageSize"], item["orientation"])
         framed = _map_box(forward, physical_frame)
         scale = self.policy["renderDpi"] / 72
@@ -1265,6 +1280,10 @@ class PDFRecovery:
     def read(self, item, pass_id, kind):
         try:
             plan = self.read_plan(item, pass_id, kind)
+            if plan is None:
+                item["unit"].update(state="unresolved", reason="no-clear-table-edge", activePass=None)
+                item["confirmation"] = {"state": "unresolved", "basis": None}
+                return None
         except ServiceError as exc:
             if exc.code != TABLE_TOO_LARGE:
                 raise
@@ -1448,11 +1467,21 @@ class PDFRecovery:
         # A false weak proposal may be rejected only with explicit visual non-table evidence.
         if self.reject_non_table(item, visual):
             return
-        for baseline in item["candidates"]:
+        # Every crop can share the same missing ink, even with different
+        # margins or tiles. Where the page supplied values, require a match
+        # against the page itself before confirming this occurrence.
+        page_reads = [c for c in item["candidates"] if c["method"] == "model-transcription"
+                      and _has_values(_export_rows(c))]
+        for baseline in page_reads or item["candidates"]:
             if baseline["id"] == visual["id"] or not baseline["rowCount"] or not _whole_read(baseline) or not _whole_read(visual):
                 continue
             comparison = compare_candidates(self.comparison_view(baseline, item), self.comparison_view(visual, item))
             item["comparisons"].append({"leftCandidateId": baseline["id"], "rightCandidateId": visual["id"], **comparison})
+            if page_reads:
+                if not comparison["agreed"]:
+                    break
+                if baseline is not page_reads[-1]:
+                    continue
             native = baseline["method"] in {"geometry", "orientation-native", "native-text-layer", "line-text", "text-alignment"}
             stale_native = native and item["recovery"]["state"] == "recovered" and baseline["id"] != item["recovery"]["candidate"]["id"]
             visual_pair = baseline["method"] in {"visual", "tile-aggregation"} and visual["method"] in {"visual", "tile-aggregation"}
@@ -1542,7 +1571,8 @@ class PDFRecovery:
                 item["unit"] = self.units[item["unit"]["id"]]
                 items[deferred["id"]] = item
                 unit = item["unit"]
-                if item["confirmation"]["state"] != "unresolved" or item.get("rejected"):
+                if (item["confirmation"]["state"] != "unresolved" or item.get("rejected")
+                        or unit.get("reason") == "no-clear-table-edge"):
                     continue
                 while unit.get("activePass") or unit.get("passesSpent", 0) < self.policy["maxAdditionalPasses"]:
                     if not self.available() or self.policy["maxModelCalls"] is not None and self.calls >= self.policy["maxModelCalls"]:

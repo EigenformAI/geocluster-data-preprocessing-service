@@ -12,7 +12,7 @@ DEFAULT_TABLE_RECOVERY = {
     'workSeconds': None,
 }
 RECOVERY_VERSIONS = {
-    'discovery': '1', 'recovery': '1', 'comparison': '1',
+    'discovery': '1', 'recovery': '2', 'comparison': '1',
     'confirmationPrompt': '3', 'scoutPrompt': '1', 'workPlan': '1',
 }
 RECOVERY_EVENT_FIELDS = {
