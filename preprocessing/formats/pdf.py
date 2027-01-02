@@ -212,6 +212,39 @@ class Renderer:
         return (max(0, math.floor(bbox[0] * scale)), max(0, math.floor(bbox[1] * scale)),
                 min(width, math.ceil(bbox[2] * scale)), min(height, math.ceil(bbox[3] * scale)))
 
+    def table_frame(self, page_index, box, page_size, margin, media_box):
+        """Move estimated edges into nearby whitespace before rotation or tiling."""
+        image, scale = self._page_image(page_index, media_box)
+        edges = self._rectangle(box, *image.size, scale)
+        # Look at most half an inch beyond the estimate. A single white
+        # column can be a gap between digits, so require a clear strip.
+        reach = math.ceil(36 * scale)
+        gap = bytes(math.ceil(5 * scale))
+        padding = math.ceil(margin * scale)
+        frame = list(edges)
+        while True:
+            previous = frame.copy()
+            for side, edge in enumerate(edges):
+                axis = side % 2
+                limit = image.size[axis] if side >= 2 else 0
+                direction = 1 if side >= 2 else -1
+                distance = min(reach, abs(limit - edge))
+                if not distance:
+                    continue
+                strip = frame.copy()
+                strip[side] = edge + direction * distance
+                strip[(side + 2) % 4] = edge
+                with image.crop(strip) as area, area.convert("L") as gray, gray.point(
+                        lambda shade: 255 if shade < 190 else 0) as ink:
+                    projection = bytes(ink.getprojection()[axis])
+                start = projection[::direction].find(gap)
+                if start < 0 and distance < abs(limit - edge):
+                    return None
+                frame[side] = limit if start < 0 else edge + direction * (start + padding)
+            # Widening one side may expose ink across another at a corner.
+            if frame == previous:
+                return [min(page_size[i % 2], pixel / scale) for i, pixel in enumerate(frame)]
+
     def whole_page(self, source, page_image):
         if not page_image or page_image.get("source") != source:
             return False
